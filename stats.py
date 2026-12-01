@@ -3,8 +3,13 @@
 Paired comparisons
     internal: pooled out-of-fold predictions of the 5 folds (families F1 full-label, F2 label-budget);
     external: mean class probabilities of the 5 fold models. Full-label comparisons (the 8 of F1): E1
-              ISIC 2019, E2 PH2; Amendment 1: E3 Derm7pt. Label-budget comparisons (the 9 of F2, Amendment 1):
+              ISIC 2019, E2 PH2; Amendment 1: E3 Derm7pt. Label-budget comparisons (those of F2, Amendment 1):
               EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt.
+    Label budgets (Deviation 2 of the plan): the label-budget conditions are run at each budget of
+    config.DEFAULT_LABEL_BUDGETS and a run is named <condition>_b<percent>. A comparison is made at one budget,
+    against the reference of the same budget (BUDGET_PAIRS at every budget = BUDGET_FAMILY). F2 is one family
+    over all budgets, and so is each EB family: EB1, EB2 and EB3 are the three external sets, not the three
+    budgets. The column `label_budget` of the tables gives the budget of a comparison.
     The synthetic-image condition of the full-label families is `diffusion_sd` (Deviation 1 of the plan: it
     takes the place of `diffusion`, see REPLACED below); every other full-label condition is unchanged.
     Each comparison: delta of the statistic, paired bootstrap (2000 resamples) clustered by lesion wherever a
@@ -34,8 +39,9 @@ import pandas as pd
 from scipy.stats import binomtest
 from sklearn.metrics import roc_auc_score
 
-from config import (BUDGET_STRATEGIES, CLASSES, DEFAULT_BUDGET_MODELS, DEFAULT_FULL_STRATEGIES, DEFAULT_MODELS,
-                    FULL_STRATEGIES)
+from config import (BUDGET_STRATEGIES, CLASSES, DEFAULT_BUDGET_MODELS, DEFAULT_BUDGET_STRATEGIES,
+                    DEFAULT_FULL_STRATEGIES, DEFAULT_LABEL_BUDGETS, DEFAULT_MODELS, FULL_STRATEGIES, parse_run_name,
+                    run_name)
 
 C = len(CLASSES)
 MEL = CLASSES.index("mel")
@@ -52,13 +58,58 @@ PROTOCOL_FULL = list(dict.fromkeys(REPLACED.get(s, s) for s in DEFAULT_FULL_STRA
 # Every condition the tables know, protocol conditions first. A full-label condition outside the protocol
 # (dcgan, balanced_softmax, diffusion) is described but never tested.
 FULL_CONDITIONS = PROTOCOL_FULL + [s for s in FULL_STRATEGIES if s not in PROTOCOL_FULL]
-CONDITIONS = FULL_CONDITIONS + [s for s in BUDGET_STRATEGIES if s not in FULL_CONDITIONS]
+# Label-budget conditions (Deviation 2): the conditions of the protocol first. A condition outside it
+# (st_cwl, fixmatch, al_lc, al_cwl) is described but never tested.
+BUDGET_CONDITIONS = DEFAULT_BUDGET_STRATEGIES + [s for s in BUDGET_STRATEGIES if s not in DEFAULT_BUDGET_STRATEGIES]
+PROTOCOL_BUDGETS = list(DEFAULT_LABEL_BUDGETS)                      # 10 %, 25 %, 50 % of the training fold
+# The runs of the protocol, in the order of the tables: the full-label conditions, then budget by budget the
+# label-budget conditions under their run names (sup_b10, ..., al_coreset_b50).
+CONDITIONS = FULL_CONDITIONS + [run_name(s, b) for b in PROTOCOL_BUDGETS for s in BUDGET_CONDITIONS]
+
+
+def order_runs(names):
+    """(known, unknown). known: the run names this analysis can place, in the order of the tables: full-label
+    conditions, then the label-budget runs by budget (any budget, not only those of the protocol) and
+    condition. unknown: every other name, e.g. a label-budget condition whose file name has no budget."""
+    names = set(names)
+    parsed = {n: parse_run_name(n) for n in names}
+    known = [s for s in FULL_CONDITIONS if s in names]
+    budget = [n for n, (cond, b) in parsed.items() if cond is not None and b is not None]
+    known += sorted(budget, key=lambda n: (parsed[n][1], BUDGET_CONDITIONS.index(parsed[n][0])))
+    return known, sorted(n for n, (cond, _) in parsed.items() if cond is None)
+
+
+def label_budget_of(name):
+    """The label budget of a run name (0.10 for 'al_bald_b10'); nan for a full-label condition."""
+    budget = parse_run_name(name)[1]
+    return np.nan if budget is None else budget
+
+
+def is_budget_run(name):
+    return parse_run_name(name)[1] is not None
+
+
+def budget_key(budget):
+    """'B10' for 0.10: the part of a values.json key that names a budget."""
+    return f"B{round(100 * budget):02d}"
+
+
+def run_label(name, names):
+    """Display name of a run from the names of the conditions: 'AL: BALD (10%)' for al_bald_b10. A name the
+    analysis does not know is returned as it is."""
+    cond, budget = parse_run_name(name)
+    if cond is None:
+        return names.get(name, name)
+    return names.get(cond, cond) if budget is None else f"{names.get(cond, cond)} ({100 * budget:.0f}%)"
+
 
 # ------------------------------------------------------------------ families (fixed, ANALYSIS_PLAN.md section 6)
 FULL_FAMILY = [(s, "baseline") for s in PROTOCOL_FULL if s != "baseline"]
-BUDGET_FAMILY = [("selftrain", "sup50"), ("st_cwl", "sup50"), ("fixmatch", "sup50"), ("al_lc", "random"),
-                 ("al_entropy", "random"), ("al_bald", "random"), ("al_coreset", "random"), ("al_cwl", "al_lc"),
-                 ("st_cwl", "selftrain")]
+# Deviation 2: at every budget, each condition against the reference of the same budget (sup for the
+# semi-supervised conditions, random for active learning). Nothing is compared across budgets.
+BUDGET_PAIRS = [("selftrain", "sup"), ("fixmatch_da", "sup"), ("al_entropy", "random"), ("al_bald", "random"),
+                ("al_coreset", "random")]
+BUDGET_FAMILY = [(run_name(s, b), run_name(ref, b)) for b in PROTOCOL_BUDGETS for s, ref in BUDGET_PAIRS]
 EXTERNAL_FAMILIES = {"isic2019": "macro_f1", "ph2": "mel_auc"}      # pre-registered: external set -> statistic
 AMENDMENT_EXTERNAL = {"derm7pt": "macro_f1"}                        # Amendment 1
 EXTERNAL_METRIC = {**EXTERNAL_FAMILIES, **AMENDMENT_EXTERNAL}
@@ -77,7 +128,8 @@ PLAN_FAMILIES = {
                size=len(FULL_FAMILY) * len(DEFAULT_MODELS)),
 }
 # The comparisons made on an external set. full: the 8 of F1 on every backbone (families E...); budget
-# (Amendment 1, A1.7): the 9 of F2 on the label-budget backbones (families EB...).
+# (Amendment 1, A1.7, with the budgets of Deviation 2): those of F2, i.e. 5 at each of the 3 budgets, on the
+# label-budget backbones (families EB...; one family per external set, over all budgets).
 EXTERNAL_REGIMES = {
     "full": dict(prefix="E", pairs=FULL_FAMILY, size=len(FULL_FAMILY) * len(DEFAULT_MODELS)),
     "budget": dict(prefix="EB", pairs=BUDGET_FAMILY, size=len(BUDGET_FAMILY) * len(DEFAULT_BUDGET_MODELS)),
@@ -203,7 +255,8 @@ def meaningful(delta, p_holm, floor):
 
 
 def family_size(family):
-    """The fixed size of a family: its pairs x the backbones of the protocol (32 or 27)."""
+    """The fixed size of a family: its pairs x the backbones of the protocol (32, or 45 for a label-budget
+    family: 5 comparisons x 3 budgets x 3 backbones)."""
     return PLAN_FAMILIES[family]["size"] if family in PLAN_FAMILIES else EXTERNAL_REGIMES[family_regime(family)]["size"]
 
 
@@ -315,7 +368,7 @@ def view_statistic(dataset, view):
 
 # ------------------------------------------------------------------ the comparison tables
 ID_COLS = ["family", "regime", "pre_registered", "dataset", "site", "adjustment", "metric", "model", "strategy",
-           "reference"]
+           "reference", "label_budget"]
 
 
 def _seed(*parts):
@@ -335,13 +388,15 @@ def compare_internal(get_pooled, complete, models, budget_models, B=N_BOOT):
                 if a is not None and b is not None:
                     rows.append(dict(family=fam, regime=family_regime(fam), pre_registered=True, dataset="ham10000",
                                      site="all", adjustment="raw", metric="macro_f1", model=m, strategy=s, reference=ref,
-                                     floor_scope="internal", **paired_test(a, b, B, _seed(m, s, ref))))
+                                     label_budget=label_budget_of(s), floor_scope="internal",
+                                     **paired_test(a, b, B, _seed(m, s, ref))))
     return pd.DataFrame(rows)
 
 
 def compare_external(get_views, models, B=N_BOOT, budget_models=()):
-    """External families on every external set: the 8 comparisons of F1 for `models` (E1, E2, E3) and the 9
-    comparisons of F2 for `budget_models` (EB1, EB2, EB3); for the multi-class sets again per site and after
+    """External families on every external set: the 8 comparisons of F1 for `models` (E1, E2, E3) and the
+    comparisons of F2 (5 at each budget) for `budget_models` (EB1, EB2, EB3: one family per set, over all
+    budgets); for the multi-class sets again per site and after
     EM prior adaptation (Amendment 1). The seed-noise floor of a comparison is that of its set, site and
     adjustment (the baseline over the extra seeds), for both regimes.
     get_views(dataset, model, strategy) -> external_views(...) of the 5-fold ensemble, or None."""
@@ -364,7 +419,8 @@ def compare_external(get_views, models, B=N_BOOT, budget_models=()):
                         fam = family_id(dataset, site, how, regime)
                         rows.append(dict(family=fam, regime=regime, pre_registered=fam in PLAN_FAMILIES,
                                          dataset=dataset, site=site, adjustment=how, metric=metric, model=m,
-                                         strategy=s, reference=ref, floor_scope=scope_key(dataset, site, how),
+                                         strategy=s, reference=ref, label_budget=label_budget_of(s),
+                                         floor_scope=scope_key(dataset, site, how),
                                          **paired_test(a, ref_views[(site, how)], B, seed, metric, a["classes"])))
     return pd.DataFrame(rows)
 

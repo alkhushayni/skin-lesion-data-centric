@@ -13,6 +13,12 @@ sets (ISIC 2019, Derm7pt): the prior-shift analysis (raw, EM-adapted and oracle 
 analyses per site (BCN, MSK). The synthetic-image condition of the full-label families is `diffusion_sd`
 (Deviation 1 of the plan); `diffusion`, `dcgan` and `balanced_softmax` are described and never tested.
 
+Label budgets (Deviation 2 of the plan): a label-budget run is the file <condition>_b<percent>.npz/.json
+(al_bald_b10 = al_bald at the 10 % budget; config.parse_run_name). In every table the run name is the
+"strategy"; a comparison is made at one budget against the reference of the same budget (sup or random),
+F2 is one Holm family over all budgets, and EB1, EB2, EB3 are one family per external set over all budgets.
+In values.json a label-budget run has the key of its condition followed by _B<percent> (ALB_B10).
+
 Writes to <results>/analysis/: per_run_metrics.csv, summary.csv, comparisons_internal.csv,
 comparisons_external.csv, external_prior_shift.csv, external_priors.csv, seed_noise.csv, per_class_f1.csv,
 external_metrics.csv, external_sets.csv, process_configs.csv, values.json (all numbers/sentences used by
@@ -30,13 +36,14 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_curve, auc as sk_auc
 
-from config import CLASSES, MODELS, BUDGET_STRATEGIES, EXTRA_TRAIN_SEEDS
+from config import CLASSES, MODELS, AL_STRATEGIES, EXTRA_TRAIN_SEEDS, parse_run_name
 from metrics import compute_metrics, binary_melanoma_metrics, confusion
 from models import DISPLAY_NAMES
 from runinfo import read_process_configs, config_differences, process_config_table
-from stats import (BUDGET_FAMILY, CONDITIONS, EXTERNAL_METRIC, FULL_CONDITIONS, FULL_FAMILY,
-                   PAIRED_ADJUSTMENTS, REFERENCES, compare_external, compare_internal, decide, external_views,
-                   family_id, gaps, prior_shift_tables, scope_key, statistic, view_statistic, write_comparisons)
+from stats import (BUDGET_FAMILY, EXTERNAL_METRIC, FULL_FAMILY, PAIRED_ADJUSTMENTS, REFERENCES, budget_key,
+                   compare_external, compare_internal, decide, external_views, family_id, gaps, is_budget_run,
+                   order_runs, prior_shift_tables, run_label, scope_key, statistic, view_statistic,
+                   write_comparisons)
 
 C = len(CLASSES)
 MEL = CLASSES.index("mel")
@@ -44,15 +51,16 @@ MKEY = {"cnn": "CNN", "resnet50": "RES", "inceptionv3": "INC", "mobilenetv2": "M
         "vit_b16": "VIT", "convnext_tiny": "CNX", "dinov2_vitb14": "DIN", "panderm": "PAN"}
 SKEY = {"baseline": "BASE", "cwl": "CWL", "focal": "FOC", "oversample": "OVS", "dcgan": "DCG", "diffusion": "DIF",
         "diffusion_sd": "DSD", "logit_adjusted_loss": "LAL", "ldam_drw": "LDM", "crt": "CRT", "posthoc_la": "PLA", "balanced_softmax": "BSM",
-        "sup50": "SUP", "selftrain": "ST", "st_cwl": "STC", "fixmatch": "FXM", "random": "RND", "al_lc": "ALC",
-        "al_entropy": "ALE", "al_bald": "ALB", "al_coreset": "ALS", "al_cwl": "ALW"}
+        "sup": "SUP", "selftrain": "ST", "st_cwl": "STC", "fixmatch": "FXM", "fixmatch_da": "FDA", "random": "RND",
+        "al_lc": "ALC", "al_entropy": "ALE", "al_bald": "ALB", "al_coreset": "ALS", "al_cwl": "ALW"}
 SNAME = {"baseline": "Baseline", "cwl": "Class-weighted loss", "focal": "Focal loss", "oversample": "Oversampling",
          "dcgan": "DCGAN augmentation", "diffusion": "DDPM augmentation",
          "diffusion_sd": "Stable Diffusion + LoRA augmentation",
          "logit_adjusted_loss": "Logit-adjusted loss", "ldam_drw": "LDAM-DRW", "crt": "Classifier re-training",
          "posthoc_la": "Post-hoc logit adjustment", "balanced_softmax": "Balanced softmax",
-         "sup50": "Supervised (50%)",
+         "sup": "Supervised",
          "selftrain": "Self-training", "st_cwl": "Self-training + CWL", "fixmatch": "FixMatch",
+         "fixmatch_da": "FixMatch + distribution alignment",
          "random": "Random sampling", "al_lc": "AL: least confidence", "al_entropy": "AL: entropy",
          "al_bald": "AL: BALD", "al_coreset": "AL: core-set", "al_cwl": "AL: least confidence + CWL"}
 METRICS = {"accuracy": "ACC", "balanced_accuracy": "BACC", "macro_f1": "MF1", "mcc": "MCC", "auc": "AUC",
@@ -68,13 +76,37 @@ QUALITY = [("fid", "{:.1f}", 1), ("kid", "{:.1f}", 1000), ("nn_ssim", "{:.3f}", 
            ("frac_nn_ssim_above_threshold", "{:.1f}", 100)]
 
 
+def skey(run):
+    """Key of a run in values.json: the key of its condition, and for a label-budget run the budget
+    (al_bald_b10 -> ALB_B10)."""
+    cond, budget = parse_run_name(run)
+    return SKEY[cond] if budget is None else f"{SKEY[cond]}_{budget_key(budget)}"
+
+
+def sname(run):
+    """Display name of a run (al_bald_b10 -> 'AL: BALD (10%)')."""
+    return run_label(run, SNAME)
+
+
+condition_of = lambda run: parse_run_name(run)[0]
+budget_of = lambda run: parse_run_name(run)[1]
+pct = lambda budget: f"{100 * budget:.0f}%"
+
+
 # ------------------------------------------------------------------ loading
 def load_runs(res_dir):
+    """Every finished run of a results folder: {(fold, model, run name): ...}. The run name is the file
+    name: <condition> for a full-label run, <condition>_b<percent> for a label-budget run. The record
+    inside the file must name the same run."""
     runs = {}
     for js in glob.glob(os.path.join(res_dir, "fold*", "*", "*.json")):
         info = json.load(open(js))
+        name = os.path.basename(js)[:-5]
+        if info.get("strategy", name) != name:
+            raise SystemExit(f"{js}: the file is named '{name}' but its record says '{info['strategy']}'; "
+                             f"result files must not be renamed")
         z = np.load(js[:-5] + ".npz", allow_pickle=True)
-        runs[(info["fold"], info["model"], info["strategy"])] = dict(
+        runs[(info["fold"], info["model"], name)] = dict(
             info=info, probs=z["probs"], y=z["y"], image_id=z["image_id"], lesion_id=z["lesion_id"],
             ext={k[4:]: z[k] for k in z.files if k.startswith("ext_")})
     if not runs:
@@ -216,11 +248,13 @@ def main():
     df.to_csv(os.path.join(out, "per_run_metrics.csv"), index=False)
     edf.to_csv(os.path.join(out, "external_metrics.csv"), index=False)
     models = [m for m in MODELS if m in set(df.model)]
-    strategies = [s for s in CONDITIONS if s in set(df.strategy)]
-    unknown = sorted(set(df.strategy) - set(CONDITIONS))
+    strategies, unknown = order_runs(df.strategy)       # run names: conditions, label-budget runs with their budget
     if unknown:
-        print(f"WARNING: conditions this analysis does not know are left out of every table: {', '.join(unknown)}")
-    budget_models = [m for m in models if set(df[df.model == m].strategy) & set(BUDGET_STRATEGIES)]
+        print(f"WARNING: runs this analysis cannot place are left out of every table (unknown condition, or a "
+              f"label-budget condition whose file name has no budget): {', '.join(unknown)}")
+    budget_models = [m for m in models if any(is_budget_run(s) for s in set(df[df.model == m].strategy))]
+    budgets = sorted({budget_of(s) for s in strategies if is_budget_run(s)})
+    V["LABEL_BUDGETS"] = ", ".join(pct(b) for b in budgets)
     df.groupby(["model", "strategy"]).agg(["mean", "std"]).to_csv(os.path.join(out, "summary.csv"))
     V["N_FOLDS"] = str(df.fold.nunique())
     V["N_MODELS"] = str(len(models))
@@ -232,13 +266,13 @@ def main():
             if sub.empty:
                 continue
             for met, key in METRICS.items():
-                V[f"{SKEY[s]}_{MKEY[m]}_{key}"] = fmt_ms(sub[met].mean(), sd(sub[met]), met in PCT)
+                V[f"{skey(s)}_{MKEY[m]}_{key}"] = fmt_ms(sub[met].mean(), sd(sub[met]), met in PCT)
     for s in strategies:   # mean over architectures (fold means first)
         sub = df[df.strategy == s].groupby("model").mean(numeric_only=True)
         for met, key in METRICS.items():
-            V[f"{SKEY[s]}_MEAN_{key}"] = fmt_ms(sub[met].mean(), sd(sub[met]), met in PCT)
+            V[f"{skey(s)}_MEAN_{key}"] = fmt_ms(sub[met].mean(), sd(sub[met]), met in PCT)
         t = df[df.strategy == s]
-        V[f"TIME_{SKEY[s]}"] = f"{t.train_minutes.mean() + t.generator_minutes.mean() / max(1, len(models)):.1f}"
+        V[f"TIME_{skey(s)}"] = f"{t.train_minutes.mean() + t.generator_minutes.mean() / max(1, len(models)):.1f}"
 
     # ---------------- external validation
     if not edf.empty:
@@ -252,7 +286,7 @@ def main():
                     if EXTERNAL_METRIC.get(name) != "mel_auc" \
                     else ["mel_auc", "mel_sens_at_spec80", "mel_spec_at_sens90", "mel_vs_nv_accuracy"]
                 for met in [c for c in cols if c in sub.columns]:
-                    V[f"EXT_{name.upper()}_{SKEY[s]}_{METRICS.get(met, met.upper())}"] = fmt_ms(
+                    V[f"EXT_{name.upper()}_{skey(s)}_{METRICS.get(met, met.upper())}"] = fmt_ms(
                         sub[met].mean(), sd(sub[met]), met in PCT or met == "mel_vs_nv_accuracy")
             for m in models:
                 sub = e[(e.strategy == "baseline") & (e.model == m)]
@@ -297,7 +331,7 @@ def main():
     for s in strategies:
         sub = pcf[pcf.strategy == s]
         for c in CLASSES:
-            V[f"PCF1_{SKEY[s]}_{c.upper()}"] = f"{sub[c].mean():.3f}"
+            V[f"PCF1_{skey(s)}_{c.upper()}"] = f"{sub[c].mean():.3f}"
 
     # ---------------- completeness: tests are made on all folds only (the families are fixed, section 6)
     recs = read_process_configs(a.results)
@@ -360,12 +394,12 @@ def main():
     priors.to_csv(os.path.join(out, "external_priors.csv"), index=False)
 
     # keys: ECMP_<SET>[_<SITE>_<ADJ>]_<COND>_<MODEL> for the comparisons with the baseline, and
-    # ECMP_BUDGET_<SET>[_<SITE>_<ADJ>]_<COND>vs<REF>_<MODEL> for the label-budget comparisons
+    # ECMP_BUDGET_<SET>[_<SITE>_<ADJ>]_<COND>_B<percent>vs<REF>_B<percent>_<MODEL> for the label-budget comparisons
     cell = lambda r: ("BUDGET_" if r.regime == "budget" else "") + (
         r.dataset.upper() if (r.site, r.adjustment) == ("all", "raw") else f"{r.dataset}_{r.site}_{r.adjustment}".upper())
     if not ecdf.empty:
         for r in ecdf.itertuples():
-            cond = SKEY[r.strategy] if r.regime == "full" else f"{SKEY[r.strategy]}vs{SKEY[r.reference]}"
+            cond = skey(r.strategy) if r.regime == "full" else f"{skey(r.strategy)}vs{skey(r.reference)}"
             key = f"ECMP_{cell(r)}_{cond}_{MKEY[r.model]}"
             V[key] = f"{r.delta:+.3f}{'*' if r.meaningful else ''}\n[{r.lo:+.3f}, {r.hi:+.3f}]"
             V[key + "_PBS"] = f_p(r.p_boot_holm)
@@ -377,11 +411,11 @@ def main():
         for how in ("raw", "em", "oracle"):
             v = getattr(r, f"macro_f1_{how}")
             if not pd.isna(v):
-                V[f"PS_{r.dataset}_{r.site}_{how}_{SKEY[r.strategy]}_{MKEY[r.model]}".upper()] = f"{v:.3f}"
+                V[f"PS_{r.dataset}_{r.site}_{how}_{skey(r.strategy)}_{MKEY[r.model]}".upper()] = f"{v:.3f}"
 
     if not cdf.empty:
         for r in cdf.itertuples():
-            key = f"CMP_{SKEY[r.strategy]}vs{SKEY[r.reference]}_{MKEY[r.model]}"
+            key = f"CMP_{skey(r.strategy)}vs{skey(r.reference)}_{MKEY[r.model]}"
             V[key] = f"{r.delta:+.3f}{'*' if sig(r) else ''}\n[{r.lo:+.3f}, {r.hi:+.3f}]"
             V[key + "_DMF1"] = f_d(r.delta, r.lo, r.hi)
             V[key + "_PBS"] = f_p(r.p_boot_holm)
@@ -389,10 +423,10 @@ def main():
         for fam, key in (("F1", "FULL"), ("F2", "BUDGET")):
             V[f"N_CMP_{key}"] = str(int((cdf.family == fam).sum()))
 
-    # ---------------- ranking within regimes
-    for regime in (FULL_CONDITIONS, BUDGET_STRATEGIES):
-        present = [s for s in regime if s in strategies]
-        ms = models if regime is FULL_CONDITIONS else budget_models
+    # ---------------- ranking within regimes (a label-budget run: among the runs of the same budget)
+    groups = [(models, [s for s in strategies if not is_budget_run(s)])]
+    groups += [(budget_models, [s for s in strategies if budget_of(s) == b]) for b in budgets]
+    for ms, present in groups:
         ranks = {s: [] for s in present}
         for m in ms:
             vals = {s: df[(df.model == m) & (df.strategy == s)].macro_f1.mean() for s in present}
@@ -401,7 +435,7 @@ def main():
                 ranks[s].append(i + 1)
         for s in present:
             if ranks[s]:
-                V[f"RANK_{SKEY[s]}"] = f"{np.mean(ranks[s]):.1f}"
+                V[f"RANK_{skey(s)}"] = f"{np.mean(ranks[s]):.1f}"
 
     # ---------------- split sizes
     sizes = [{k: len(v) for k, v in json.load(open(js)).items()} for js in glob.glob(os.path.join(a.results, "splits", "*.json"))]
@@ -410,8 +444,9 @@ def main():
         for k in sz.index:
             V[f"N_{k.upper()}"] = f"{sz[k]:.0f}"
 
-    # ---------------- active learning mechanism and self-training behaviour
-    al = {s: [r["info"]["extras"] for kk, r in runs.items() if kk[2] == s] for s in strategies if s.startswith("al_") or s == "random"}
+    # ---------------- active learning mechanism and self-training behaviour, per budget (keys end in _B<percent>)
+    al = {s: [r["info"]["extras"] for kk, r in runs.items() if kk[2] == s] for s in strategies
+          if is_budget_run(s) and condition_of(s) in AL_STRATEGIES}
     def minority_share(infos):
         tot = mino = 0
         for e in infos:
@@ -422,19 +457,22 @@ def main():
         return 100 * mino / max(tot, 1)
     for s, infos in al.items():
         if infos:
-            V[f"MINSHARE_{SKEY[s]}"] = f"{minority_share(infos):.1f}"
-            V["AL_ROUNDS"], V["AL_QUERY"] = str(infos[0]["rounds"]), f"{np.mean([e['query_size'] for e in infos]):.0f}"
-            V["AL_INIT_N"] = f"{np.mean([e['initial_labelled'] for e in infos]):.0f}"
-            V["AL_FINAL_N"] = f"{np.mean([e['n_labelled'] for e in infos]):.0f}"
-    st = [r["info"]["extras"] for kk, r in runs.items() if kk[2] == "selftrain"]
-    if st:
+            b = budget_key(budget_of(s))
+            V[f"MINSHARE_{skey(s)}"] = f"{minority_share(infos):.1f}"
+            V[f"AL_ROUNDS_{b}"] = str(infos[0]["rounds"])
+            V[f"AL_QUERY_{b}"] = f"{np.mean([e['query_size'] for e in infos]):.0f}"
+            V[f"AL_INIT_N_{b}"] = f"{np.mean([e['initial_labelled'] for e in infos]):.0f}"
+            V[f"AL_FINAL_N_{b}"] = f"{np.mean([e['n_labelled'] for e in infos]):.0f}"
+    for s in [s for s in strategies if is_budget_run(s) and condition_of(s) == "selftrain"]:
+        st = [r["info"]["extras"] for kk, r in runs.items() if kk[2] == s]
+        b = budget_key(budget_of(s))
         for it in range(1, 6):
             pts = [e["rounds"][it] for e in st if len(e["rounds"]) > it and e["rounds"][it].get("n_pseudo", 0) > 0]
-            V[f"ST_NPSEUDO_IT{it}"] = f"{np.mean([p['n_pseudo'] for p in pts]):.0f}" if pts else "–"
-            V[f"ST_PACC_IT{it}"] = f"{100 * np.mean([p['pseudo_acc'] for p in pts]):.1f}" if pts else "–"
-            V[f"ST_PF1MIN_IT{it}"] = f"{np.mean([np.mean([p['pseudo_f1_per_class'][c] for c in MINORITY]) for p in pts]):.3f}" if pts else "–"
+            V[f"ST_NPSEUDO_IT{it}_{b}"] = f"{np.mean([p['n_pseudo'] for p in pts]):.0f}" if pts else "–"
+            V[f"ST_PACC_IT{it}_{b}"] = f"{100 * np.mean([p['pseudo_acc'] for p in pts]):.1f}" if pts else "–"
+            V[f"ST_PF1MIN_IT{it}_{b}"] = f"{np.mean([np.mean([p['pseudo_f1_per_class'][c] for c in MINORITY]) for p in pts]):.3f}" if pts else "–"
         sel = [e["selected_iteration"] for e in st]
-        V["ST_SEL_ITER_MEDIAN"], V["ST_SEL_ITER_RANGE"] = f"{np.median(sel):.0f}", f"{min(sel)}–{max(sel)}"
+        V[f"ST_SEL_ITER_MEDIAN_{b}"], V[f"ST_SEL_ITER_RANGE_{b}"] = f"{np.median(sel):.0f}", f"{min(sel)}–{max(sel)}"
 
     # ---------------- synthetic image quality (<generator>_report_fold<k>.json, written by run_experiments.py)
     for gen in GENERATORS:
@@ -508,9 +546,10 @@ def sensitivity(root, df, V, out):
     if not rows:
         return
     s = pd.DataFrame(rows)
+    s = s[s.strategy.isin(order_runs(s.strategy)[0])]      # runs the analysis can place (see main)
     s.to_csv(os.path.join(out, "sensitivity.csv"), index=False)
     for (param, val, strat), g in s.groupby(["param", "value", "strategy"]):
-        V[f"SENS_{param.upper()}_{val}_{SKEY[strat]}_MF1"] = f"{g.macro_f1.mean():.3f} ± {g.macro_f1.std(ddof=1) if len(g) > 1 else 0:.3f}"
+        V[f"SENS_{param.upper()}_{val}_{skey(strat)}_MF1"] = f"{g.macro_f1.mean():.3f} ± {g.macro_f1.std(ddof=1) if len(g) > 1 else 0:.3f}"
 
 
 # ------------------------------------------------------------------ generated sentences
@@ -541,23 +580,27 @@ def sentences(df, edf, cdf, models, budget_models, V):
         if e["up"] and e["down"]:
             return f"The effect of {name.lower()} depended on the architecture: significant gains for {', '.join(e['up'])} and losses for {', '.join(e['down'])} (change {rng})."
         return f"{name} did not differ significantly from {refname} for any architecture under the pre-registered decision rule (change {rng})."
-    names = {"cwl": "class-weighted loss", "focal": "focal loss", "oversample": "oversampling", "dcgan": "DCGAN augmentation",
-             "diffusion": "DDPM augmentation", "diffusion_sd": "Stable Diffusion augmentation",
-             "logit_adjusted_loss": "logit-adjusted loss", "ldam_drw": "LDAM-DRW",
-             "crt": "classifier re-training", "posthoc_la": "post-hoc logit adjustment",
-             "selftrain": "self-training", "st_cwl": "self-training with CWL",
-             "fixmatch": "FixMatch", "al_lc": "least-confidence AL", "al_entropy": "entropy AL", "al_bald": "BALD AL",
-             "al_coreset": "core-set AL", "al_cwl": "least-confidence AL with CWL"}
-    refs = {"baseline": "standard training", "sup50": "supervised training on the same labels",
-            "random": "random sampling at the same budget", "al_lc": "least-confidence AL without CWL",
-            "selftrain": "self-training without CWL"}
+    cond_names = {"cwl": "class-weighted loss", "focal": "focal loss", "oversample": "oversampling", "dcgan": "DCGAN augmentation",
+                  "diffusion": "DDPM augmentation", "diffusion_sd": "Stable Diffusion augmentation",
+                  "logit_adjusted_loss": "logit-adjusted loss", "ldam_drw": "LDAM-DRW",
+                  "crt": "classifier re-training", "posthoc_la": "post-hoc logit adjustment",
+                  "selftrain": "self-training", "st_cwl": "self-training with CWL", "fixmatch": "FixMatch",
+                  "fixmatch_da": "FixMatch with distribution alignment",
+                  "al_lc": "least-confidence AL", "al_entropy": "entropy AL", "al_bald": "BALD AL",
+                  "al_coreset": "core-set AL", "al_cwl": "least-confidence AL with CWL"}
+    names = {s: cond_names[condition_of(s)] for s, _ in FULL_FAMILY + BUDGET_FAMILY}     # by run name
+    # the reference of a label-budget comparison is the one of the same budget, and the sentence says which
+    cond_refs = {"baseline": lambda b: "standard training",
+                 "sup": lambda b: f"supervised training on the same {pct(b)} of the labels",
+                 "random": lambda b: f"random sampling at the {pct(b)} budget"}
+    refs = {ref: cond_refs[condition_of(ref)](budget_of(ref)) for _, ref in FULL_FAMILY + BUDGET_FAMILY}
     effs = {}
     for s, ref in FULL_FAMILY + BUDGET_FAMILY:
         e = effect(s, ref)
         if e:
             effs[(s, ref)] = e
-            V[f"TXT_{SKEY[s]}vs{SKEY[ref]}"] = sentence(names[s][0].upper() + names[s][1:], refs[ref], e)
-            V[f"TXT_{SKEY[s]}vs{SKEY[ref]}_LC"] = V[f"TXT_{SKEY[s]}vs{SKEY[ref]}"][0].lower() + V[f"TXT_{SKEY[s]}vs{SKEY[ref]}"][1:]
+            V[f"TXT_{skey(s)}vs{skey(ref)}"] = sentence(names[s][0].upper() + names[s][1:], refs[ref], e)
+            V[f"TXT_{skey(s)}vs{skey(ref)}_LC"] = V[f"TXT_{skey(s)}vs{skey(ref)}"][0].lower() + V[f"TXT_{skey(s)}vs{skey(ref)}"][1:]
     def family(items, refname, noun):
         up, down, mixed, ns = [], [], [], []
         for n, e in items:
@@ -584,25 +627,30 @@ def sentences(df, edf, cdf, models, budget_models, V):
                              f"(mean changes: {', '.join(f'{e[chr(109)+chr(101)+chr(97)+chr(110)]:+.3f}' for _, e in ns)})")
         txt = "; ".join(parts)
         return txt[0].upper() + txt[1:] + "." if txt else ""
-    fams = {"FULL": ([s for s, _ in FULL_FAMILY], "baseline", "standard training", "full-label strategies"),
-            "AL": (["al_lc", "al_entropy", "al_bald", "al_coreset"], "random", "random sampling at the same budget",
-                   "active-learning criteria"),
-            "SEMI": (["selftrain", "st_cwl", "fixmatch"], "sup50", "supervised training on the same labels",
-                     "semi-supervised methods")}
-    for key, (ss, ref, refname, noun) in fams.items():
-        items = [(names[s], effs[(s, ref)]) for s in ss if (s, ref) in effs]
+    # one sentence per group of comparisons: the full-label ones, and at every budget the active-learning
+    # criteria (TXT_FAM_AL_B<percent>) and the semi-supervised methods (TXT_FAM_SEMI_B<percent>)
+    fams = {"FULL": (FULL_FAMILY, "full-label strategies")}
+    family_budgets = sorted({budget_of(s) for s, _ in BUDGET_FAMILY})
+    for b in family_budgets:
+        at_b = [(s, r) for s, r in BUDGET_FAMILY if budget_of(s) == b]
+        fams[f"AL_{budget_key(b)}"] = ([p for p in at_b if condition_of(p[1]) == "random"], "active-learning criteria")
+        fams[f"SEMI_{budget_key(b)}"] = ([p for p in at_b if condition_of(p[1]) == "sup"], "semi-supervised methods")
+    for key, (pairs, noun) in fams.items():
+        items = [(names[s], effs[(s, ref)]) for s, ref in pairs if (s, ref) in effs]
         if items:
-            V[f"TXT_FAM_{key}"] = family(items, refname, noun)
+            V[f"TXT_FAM_{key}"] = family(items, refs[pairs[0][1]], noun)
     full = {s: effs[(s, r)] for s, r in FULL_FAMILY if (s, r) in effs}
-    budget = {s: effs[(s, r)] for s, r in BUDGET_FAMILY[:-2] if (s, r) in effs}
+    summaries = [("FULL", full, "With full labels", "standard training")]
+    for b in family_budgets:                              # one summary per budget: TXT_ABS_BUDGET_B<percent>, ...
+        group = {s: effs[(s, r)] for s, r in BUDGET_FAMILY if budget_of(s) == b and (s, r) in effs}
+        summaries.append((f"BUDGET_{budget_key(b)}", group, f"With {pct(b)} of the labels", "the equal-budget references"))
     def sig_txt(e):
         a, b = len(e["up"]), len(e["down"])
         if a and b: return f"significant gain for {a}/{e['n']}, loss for {b}/{e['n']}"
         if a: return f"significant gain for {a}/{e['n']}"
         if b: return f"significant loss for {b}/{e['n']}"
         return "not significant for any architecture"
-    for label, group, regime, refname in (("FULL", full, "With full labels", "standard training"),
-                                          ("BUDGET", budget, "With 50% of the labels", "the equal-budget references")):
+    for label, group, regime, refname in summaries:
         if not group:
             continue
         order = sorted(group, key=lambda s: -group[s]["mean"])
@@ -639,11 +687,11 @@ def sentences(df, edf, cdf, models, budget_models, V):
         for s in sorted(full, key=lambda s: -full[s]["mean"]):
             d = (e[e.strategy == s].groupby("model").macro_f1.mean() - base).dropna()
             if len(d):
-                V[f"EXT_D_{SKEY[s]}"] = f"{d.mean():+.3f}"
+                V[f"EXT_D_{skey(s)}"] = f"{d.mean():+.3f}"
                 parts.append(f"{names[s]} {d.mean():+.3f} (internal {full[s]['mean']:+.3f})")
         top = max(full, key=lambda s: full[s]["mean"])
-        if f"EXT_D_{SKEY[top]}" in V:
-            V["TXT_TOP_FULL_EXT_D"] = V[f"EXT_D_{SKEY[top]}"]
+        if f"EXT_D_{skey(top)}" in V:
+            V["TXT_TOP_FULL_EXT_D"] = V[f"EXT_D_{skey(top)}"]
         if parts:
             V["TXT_EXT_TRANSFER"] = ("Relative to the baseline, the mean change in external ISIC 2019 macro-F1 was: "
                                      + "; ".join(parts) + ".")
@@ -700,54 +748,64 @@ def figures(runs, df, edf, pcf, cdf, models, budget_models, strategies, out, cac
                     if not np.isnan(M[i, j]):
                         ax.text(j, i, f"{M[i, j]:+.3f}{'*' if S[i, j] else ''}", ha="center", va="center", fontsize=6.5)
             ax.set_xticks(range(len(ms)), [DISPLAY_NAMES[m] for m in ms], rotation=30, ha="right")
-            ax.set_yticks(range(len(rows_)), [f"{SNAME[s]} vs {SNAME[r].lower()}" for s, r in rows_])
+            ax.set_yticks(range(len(rows_)), [f"{sname(s)} vs {sname(r).lower()}" for s, r in rows_])
             fig.colorbar(im, fraction=0.03, label="Δ macro-F1")
             ax.set_title("Change in macro-F1 (* Holm-adjusted p < 0.05 and above the seed-noise floor)")
             save(fig, out, name)
 
-    # active learning curves
-    al_like = [s for s in ["random", "al_lc", "al_entropy", "al_bald", "al_coreset", "al_cwl"] if s in strategies]
-    if al_like:
-        fig, ax = plt.subplots(1, len(budget_models), figsize=(3.0 * len(budget_models), 2.8), squeeze=False)
-        for j, m in enumerate(budget_models):
-            for s in al_like:
-                curves = [r["info"]["extras"]["curve"] for (k, mm, ss), r in runs.items() if mm == m and ss == s]
-                if not curves:
-                    continue
-                L = min(len(c) for c in curves)
-                x = 100 * np.mean([[p["frac_labelled"] for p in c[:L]] for c in curves], 0)
-                yv = np.array([[p["test_macro_f1"] for p in c[:L]] for c in curves])
-                ax[0, j].plot(x, yv.mean(0), "-o" if s != "random" else "--o", ms=2.5, lw=1, label=SNAME[s])
-            b = df[(df.model == m) & (df.strategy == "baseline")].macro_f1.mean()
-            if not np.isnan(b):
-                ax[0, j].axhline(b, color="grey", ls=":", lw=0.8, label="Baseline, 100% labels")
-            ax[0, j].set_title(DISPLAY_NAMES[m]); ax[0, j].set_xlabel("% of training fold labelled"); ax[0, j].set_ylabel("Test macro-F1")
+    # active learning curves: one row of panels per budget, one panel per label-budget backbone
+    al_runs = [s for s in strategies if is_budget_run(s) and condition_of(s) in AL_STRATEGIES]
+    al_budgets = sorted({budget_of(s) for s in al_runs})
+    if al_runs and budget_models:
+        fig, ax = plt.subplots(len(al_budgets), len(budget_models),
+                               figsize=(3.0 * len(budget_models), 2.8 * len(al_budgets)), squeeze=False)
+        for i, b in enumerate(al_budgets):
+            for j, m in enumerate(budget_models):
+                for s in [s for s in al_runs if budget_of(s) == b]:
+                    curves = [r["info"]["extras"]["curve"] for (k, mm, ss), r in runs.items() if mm == m and ss == s]
+                    if not curves:
+                        continue
+                    L = min(len(c) for c in curves)
+                    x = 100 * np.mean([[p["frac_labelled"] for p in c[:L]] for c in curves], 0)
+                    yv = np.array([[p["test_macro_f1"] for p in c[:L]] for c in curves])
+                    cond = condition_of(s)
+                    ax[i, j].plot(x, yv.mean(0), "-o" if cond != "random" else "--o", ms=2.5, lw=1, label=SNAME[cond])
+                base = df[(df.model == m) & (df.strategy == "baseline")].macro_f1.mean()
+                if not np.isnan(base):
+                    ax[i, j].axhline(base, color="grey", ls=":", lw=0.8, label="Baseline, 100% labels")
+                ax[i, j].set_title(f"{DISPLAY_NAMES[m]}, {pct(b)} budget")
+                ax[i, j].set_xlabel("% of training fold labelled"); ax[i, j].set_ylabel("Test macro-F1")
         ax[0, -1].legend(fontsize=6)
+        fig.tight_layout()
         save(fig, out, "active_learning")
 
-    # self-training iterations
-    st = [(kk[1], r["info"]["extras"]["rounds"]) for kk, r in runs.items() if kk[2] == "selftrain"]
-    if st:
-        L = max(len(x) for _, x in st)
-        its = list(range(1, L))
-        g = lambda key: [np.mean([x[i][key] for _, x in st if len(x) > i and x[i].get(key) is not None] or [np.nan]) for i in its]
-        fig, ax = plt.subplots(1, 2, figsize=(7, 2.6))
-        ax[0].bar(its, g("n_pseudo"), color="C0"); ax[0].set_xlabel("Iteration"); ax[0].set_ylabel("Pseudo-labelled images")
-        t = ax[0].twinx(); t.plot(its, 100 * np.array(g("pseudo_acc")), "o-", color="C3"); t.set_ylabel("Pseudo-label accuracy (%)")
-        f1 = [np.mean([x[i]["test_macro_f1"] for _, x in st if len(x) > i and "test_macro_f1" in x[i]] or [np.nan]) for i in range(L)]
-        ax[1].plot(range(L), f1, "o-"); ax[1].set_xlabel("Iteration (0 = supervised, 50% labels)"); ax[1].set_ylabel("Test macro-F1")
+    # self-training iterations: one row per budget
+    st_runs = [s for s in strategies if is_budget_run(s) and condition_of(s) == "selftrain"]
+    if st_runs:
+        fig, ax = plt.subplots(len(st_runs), 2, figsize=(7, 2.6 * len(st_runs)), squeeze=False)
+        for i, s in enumerate(st_runs):
+            st = [r["info"]["extras"]["rounds"] for kk, r in runs.items() if kk[2] == s]
+            L = max(len(x) for x in st)
+            its = list(range(1, L))
+            g = lambda key: [np.mean([x[n][key] for x in st if len(x) > n and x[n].get(key) is not None] or [np.nan]) for n in its]
+            ax[i, 0].bar(its, g("n_pseudo"), color="C0"); ax[i, 0].set_xlabel("Iteration"); ax[i, 0].set_ylabel("Pseudo-labelled images")
+            t = ax[i, 0].twinx(); t.plot(its, 100 * np.array(g("pseudo_acc")), "o-", color="C3"); t.set_ylabel("Pseudo-label accuracy (%)")
+            f1 = [np.mean([x[n]["test_macro_f1"] for x in st if len(x) > n and "test_macro_f1" in x[n]] or [np.nan]) for n in range(L)]
+            ax[i, 1].plot(range(L), f1, "o-"); ax[i, 1].set_ylabel("Test macro-F1")
+            ax[i, 1].set_xlabel(f"Iteration (0 = supervised, {pct(budget_of(s))} labels)")
+        fig.tight_layout()
         save(fig, out, "self_training")
 
     # per-class F1 heat map
     if not pcf.empty:
-        tab = pcf.groupby("strategy")[CLASSES].mean().reindex([s for s in CONDITIONS if s in set(pcf.strategy)])
+        tab = pcf.groupby("strategy")[CLASSES].mean().reindex([s for s in strategies if s in set(pcf.strategy)])
         fig, ax = plt.subplots(figsize=(6.2, 0.32 * len(tab) + 1.0))
         im = ax.imshow(tab.values, cmap="viridis", vmin=0, vmax=1, aspect="auto")
         for i in range(tab.shape[0]):
             for j in range(tab.shape[1]):
                 ax.text(j, i, f"{tab.values[i, j]:.2f}", ha="center", va="center", fontsize=6,
                         color="white" if tab.values[i, j] < 0.6 else "black")
-        ax.set_xticks(range(C), CLASSES); ax.set_yticks(range(len(tab)), [SNAME[s] for s in tab.index])
+        ax.set_xticks(range(C), CLASSES); ax.set_yticks(range(len(tab)), [sname(s) for s in tab.index])
         fig.colorbar(im, fraction=0.03, label="F1"); ax.set_title("Per-class F1 (pooled out-of-fold, mean over architectures)")
         save(fig, out, "per_class_f1")
 
@@ -755,12 +813,12 @@ def figures(runs, df, edf, pcf, cdf, models, budget_models, strategies, out, cac
     if not edf.empty and "isic2019" in set(edf.dataset):
         e = edf[edf.dataset == "isic2019"].groupby("strategy").macro_f1.mean()
         i_ = df.groupby("strategy").macro_f1.mean()
-        ss = [s for s in CONDITIONS if s in e.index and s in i_.index]
-        fig, ax = plt.subplots(figsize=(6.5, 2.8))
+        ss = [s for s in strategies if s in e.index and s in i_.index]
+        fig, ax = plt.subplots(figsize=(max(6.5, 0.3 * len(ss)), 2.8))
         x = np.arange(len(ss))
         ax.bar(x - 0.2, [i_[s] for s in ss], 0.4, label="HAM10000 (internal, cross-validated)")
         ax.bar(x + 0.2, [e[s] for s in ss], 0.4, label="ISIC 2019 non-HAM (external)")
-        ax.set_xticks(x, [SNAME[s] for s in ss], rotation=40, ha="right"); ax.set_ylabel("Macro-F1 (mean over architectures)")
+        ax.set_xticks(x, [sname(s) for s in ss], rotation=40, ha="right"); ax.set_ylabel("Macro-F1 (mean over architectures)")
         ax.legend(fontsize=7)
         save(fig, out, "external")
 
