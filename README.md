@@ -111,7 +111,7 @@ on the GPU at hand.
 
 ```bash
 python -m pytest tests            # unit tests, CPU, no downloads (a few minutes)
-bash tests/smoke.sh               # whole pipeline on synthetic images, CPU (numbers meaningless)
+bash tests/smoke.sh               # whole pipeline on synthetic images, CPU, about 45 minutes (numbers meaningless)
 ```
 
 Unit tests: every loss against a hand-computed example; class priors and weights from the training fold only; the leakage
