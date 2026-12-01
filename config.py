@@ -18,9 +18,9 @@ DEFAULT_MODELS = ["efficientnet_b0", "convnext_tiny", "dinov2_vitb14", "panderm"
 DEFAULT_BUDGET_MODELS = ["efficientnet_b0", "dinov2_vitb14", "panderm"]                    # protocol v2
 
 # full-label regime: every model; label-budget regime: the budget models only
-DEFAULT_FULL_STRATEGIES = ["baseline", "cwl", "focal", "oversample", "diffusion", "logit_adjusted_loss",
+DEFAULT_FULL_STRATEGIES = ["baseline", "cwl", "focal", "oversample", "diffusion_sd", "logit_adjusted_loss",
                            "ldam_drw", "crt", "posthoc_la"]                                 # protocol v2
-EXTRA_FULL_STRATEGIES = ["dcgan", "balanced_softmax"]      # kept in the code, not part of protocol v2
+EXTRA_FULL_STRATEGIES = ["dcgan", "balanced_softmax", "diffusion"]   # kept in the code, not part of protocol v2
 FULL_STRATEGIES = DEFAULT_FULL_STRATEGIES + EXTRA_FULL_STRATEGIES
 BUDGET_STRATEGIES = ["sup50", "selftrain", "st_cwl", "fixmatch",
                      "random", "al_lc", "al_entropy", "al_bald", "al_coreset", "al_cwl"]

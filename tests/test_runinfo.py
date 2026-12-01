@@ -112,7 +112,7 @@ def test_decision_rule_needs_both_the_p_value_and_the_seed_noise_floor():
 
 def test_families_are_the_pre_registered_ones():
     from analyze import FULL_FAMILY, BUDGET_FAMILY, EXTERNAL_FAMILIES
-    assert [s for s, ref in FULL_FAMILY] == ["cwl", "focal", "oversample", "diffusion", "logit_adjusted_loss",
+    assert [s for s, ref in FULL_FAMILY] == ["cwl", "focal", "oversample", "diffusion_sd", "logit_adjusted_loss",
                                             "ldam_drw", "crt", "posthoc_la"]
     assert all(ref == "baseline" for _, ref in FULL_FAMILY)
     assert len(FULL_FAMILY) * len(Config().models) == 32 and len(BUDGET_FAMILY) * len(Config().budget_models) == 27

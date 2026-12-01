@@ -11,5 +11,5 @@ for v in 0.80 0.95; do
   python run_experiments.py $COMMON --strategies sup50 selftrain --out-dir results/sens/st_threshold=$v --set st_threshold=$v
 done
 for v in 1000 2500; do
-  python run_experiments.py $COMMON --strategies diffusion --out-dir results/sens/synth_target_per_class=$v --set synth_target_per_class=$v
+  python run_experiments.py $COMMON --strategies diffusion_sd --out-dir results/sens/synth_target_per_class=$v --set synth_target_per_class=$v
 done

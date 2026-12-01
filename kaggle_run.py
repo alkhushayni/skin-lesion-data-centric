@@ -1,15 +1,19 @@
 """Kaggle launcher (GPU T4 x2): downloads the datasets, builds the image caches once, then runs one
 process per GPU in parallel and finally runs analyze.py.
 
-    python kaggle_run.py --stage test      # data check, speed benchmark, GPU-memory check (PanDerm on a T4)
+    python kaggle_run.py --stage test      # data check, speed benchmark, GPU-memory check (PanDerm on a T4),
+                                           # diffusion_sd timing with the estimated hours per fold
     python kaggle_run.py --stage select    # hyper-parameter selection on fold 0 (results/lr_selection.json)
+    python kaggle_run.py --stage generate  # diffusion_sd: LoRA and synthetic images of every fold (several sessions)
     python kaggle_run.py --stage full      # full-label conditions
     python kaggle_run.py --stage budget    # label-budget conditions
     python kaggle_run.py --stage seeds     # baseline with the 3 extra training seeds (seed-noise floor)
 
 Every stage is resumable: a later session passes --prev <user>/<notebook-slug> to restore the results of
 the earlier one, and finished runs are skipped. A stage that does not finish in one 12 h session is simply
-started again.
+started again. Stage "generate" continues the LoRA from its checkpoint and generates only the images that
+are missing; run it until every fold reports "ready", then run stage "full" (which would otherwise spend
+its sessions on generating).
 
 This file sets NO protocol value. The settings are the defaults of config.py (protocol v2); the only
 --set passed here is the number of data-loader workers, plus --panderm-blocks if the memory check of
@@ -38,15 +42,17 @@ FULL = ["baseline", "cwl", "focal", "oversample", "logit_adjusted_loss", "ldam_d
 BUDGET = ["sup50", "selftrain", "st_cwl", "fixmatch", "random", "al_lc", "al_entropy", "al_bald", "al_coreset", "al_cwl"]
 # one entry per GPU: (models, strategies in run order)
 STAGES = {
-    # GPU1 reaches the diffusion condition first and trains the fold's shared diffusion model; GPU0 runs
-    # diffusion last in each fold and waits for the samples if they are not there yet (lock in diffusion.py).
-    "full": [(["efficientnet_b0", "dinov2_vitb14"], FULL + ["diffusion"]),
-             (["convnext_tiny", "panderm"], ["baseline", "diffusion"] + FULL[1:])],
+    # diffusion_sd reads the images made by stage "generate". If they are missing, GPU1 reaches the condition
+    # first and produces them; GPU0 runs it last in each fold and waits (lock in diffusion_sd.py).
+    "full": [(["efficientnet_b0", "dinov2_vitb14"], FULL + ["diffusion_sd"]),
+             (["convnext_tiny", "panderm"], ["baseline", "diffusion_sd"] + FULL[1:])],
+    "generate": [([], None), ([], None)],
     "budget": [(["efficientnet_b0", "panderm"], BUDGET), (["dinov2_vitb14"], BUDGET)],
     "seeds": [(["efficientnet_b0", "dinov2_vitb14"], ["baseline"]), (["convnext_tiny", "panderm"], ["baseline"])],
     "select": [(["efficientnet_b0", "dinov2_vitb14"], None), (["convnext_tiny", "panderm"], None)],
 }
 EXTRA_TRAIN_SEEDS = [1, 2, 3]
+GENERATE_FOLDS = [[0, 2, 4], [1, 3]]                       # stage "generate": the folds of each GPU
 
 
 def download(panderm):
@@ -109,6 +115,42 @@ def select_cmd(roots, models, deadline, blocks):
             "--set", *settings(roots, blocks)]
 
 
+def generate_cmd(roots, folds, deadline):
+    return [sys.executable, "diffusion_sd.py", "--data-dir", roots["ham"], "--cache-dir", CACHE,
+            "--folds", *map(str, folds), "--deadline-hours", str(deadline)]
+
+
+def benchmark_diffusion_sd(meta, cfg):
+    """Measured LoRA training and sampling speed on this GPU, and the hours they imply per fold."""
+    import tempfile
+    import torch
+    from data import make_folds, fold_splits
+    from diffusion_sd import SDConfig, benchmark as sd_benchmark, estimate_hours, images_to_generate, training_fold_images
+    sd = SDConfig()                                             # the settings of the condition, unchanged
+    folds = make_folds(meta, cfg.n_folds, cfg.seed)
+    n_images, first = [], None
+    for k in range(cfg.n_folds):
+        paths, labels, _, _ = training_fold_images(meta, fold_splits(meta, folds, k, cfg))
+        n_images.append(sum(images_to_generate(labels, cfg.synth_target_per_class).values()))
+        first = first or (paths[:256], labels[:256])            # training images of fold 0
+    torch.cuda.empty_cache()
+    r = sd_benchmark(*first, sd, "cuda", tempfile.mkdtemp())
+    hours = [estimate_hours(n, sd, r["train_steps_per_sec"], r["sample_images_per_sec"]) for n in n_images]
+    print(f"  diffusion_sd on {torch.cuda.get_device_name(0)}: LoRA training {r['train_steps_per_sec']:.2f} steps/s "
+          f"(batch {sd.train_batch_size}, {sd.resolution} px, peak {r['train_peak_gb']:.1f} GB), sampling "
+          f"{r['sample_images_per_sec']:.3f} images/s ({sd.sample_steps} steps, batch {sd.sample_batch_size}, "
+          f"peak {r['sample_peak_gb']:.1f} GB)", flush=True)
+    for k, (n, (ht, hs)) in enumerate(zip(n_images, hours)):
+        print(f"    fold {k}: LoRA {sd.train_steps} steps ~{ht:.1f} h + {n} images ~{hs:.1f} h = ~{ht + hs:.1f} h", flush=True)
+    total = sum(ht + hs for ht, hs in hours)
+    print(f"    estimated: ~{total / len(hours):.1f} h per fold, ~{total:.1f} h for all {len(hours)} folds on one GPU "
+          f"(~{total / 2:.1f} h of sessions with stage 'generate' on two GPUs), quality checks not included", flush=True)
+    os.makedirs(RES, exist_ok=True)
+    json.dump(dict(r, gpu=torch.cuda.get_device_name(0), images_per_fold=n_images, hours_per_fold=[sum(h) for h in hours],
+                   hours_all_folds=total, sd_config=sd.to_dict()),
+              open(os.path.join(RES, "diffusion_sd_benchmark.json"), "w"), indent=1)
+
+
 def benchmark(roots):
     # first, in its own process and before this one touches the GPU: peak memory of one training step
     subprocess.run([sys.executable, os.path.join("scripts", "check_gpu_memory.py"),
@@ -141,12 +183,7 @@ def benchmark(roots):
         torch.cuda.synchronize()
         print(f"  {name}: {n / (time.time() - t):.0f} img/s training -> ~{7300 / (n / (time.time() - t)):.0f} s per epoch", flush=True)
         del m
-    from diffusion import train_diffusion
-    steps, cfg.diff_train_steps = cfg.diff_train_steps, 60
-    t = time.time()
-    train_diffusion(np.asarray(imgs[:512]), meta.label.values[:512], cfg, seed=0)
-    per_step = (time.time() - t) / 60
-    print(f"  diffusion {cfg.diff_resolution}px: {per_step:.2f} s per step -> {steps} steps ~{per_step * steps / 3600:.1f} h per fold", flush=True)
+    benchmark_diffusion_sd(meta, cfg)
 
 
 def restore(prev):
@@ -156,8 +193,10 @@ def restore(prev):
     src = glob.glob(os.path.join(root, "**", "results"), recursive=True)
     if src:
         shutil.copytree(src[0], RES, dirs_exist_ok=True)
-        for d in glob.glob(os.path.join(os.path.dirname(src[0]), "cache", "diffusion_fold*")):
+        for d in glob.glob(os.path.join(os.path.dirname(src[0]), "cache", "diffusion*_fold*")):
             shutil.copytree(d, os.path.join(CACHE, os.path.basename(d)), dirs_exist_ok=True)
+        for lock in glob.glob(os.path.join(CACHE, "diffusion*_fold*", "busy.lock")):   # its process ended with that session
+            os.remove(lock)
     print("restored:", len(glob.glob(os.path.join(RES, "**", "fold*", "*", "*.json"), recursive=True)), "runs;",
           "selection file", "present" if os.path.exists(SELECTION) else "absent", flush=True)
 
@@ -184,6 +223,8 @@ def main():
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu))
         if a.stage == "select":
             script = [select_cmd(roots, models, a.hours, a.panderm_blocks)]
+        elif a.stage == "generate":
+            script = [generate_cmd(roots, GENERATE_FOLDS[gpu], a.hours)]
         elif a.stage == "seeds":
             script = [cmd(roots, models, strategies, a.hours, a.panderm_blocks, out=os.path.join(SEEDS, f"seed{s}"),
                           extra_set=[f"train_seed={s}"]) for s in EXTRA_TRAIN_SEEDS]
@@ -198,7 +239,7 @@ def main():
         done = len(glob.glob(os.path.join(RES, "**", "fold*", "*", "*.json"), recursive=True))
         print(f"[{time.strftime('%H:%M')}] finished runs: {done}", flush=True)
     print("exit codes:", [p.returncode for p in procs], flush=True)
-    if glob.glob(os.path.join(OUT, "fold*", "*", "*.json")):
+    if a.stage != "generate" and glob.glob(os.path.join(OUT, "fold*", "*", "*.json")):
         subprocess.run([sys.executable, "analyze.py", "--results", OUT, "--cache-dir", CACHE, "--lr-selection", SELECTION]
                        + (["--seed-noise", SEEDS] if os.path.isdir(SEEDS) else []))
     for d in glob.glob(os.path.join(CACHE, "diffusion_fold*")):   # drop the large weights, keep samples

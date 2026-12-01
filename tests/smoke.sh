@@ -5,6 +5,7 @@
 # Steps: synthetic data -> scripts/select_lr.py -> run_experiments.py (every condition the code knows, also
 # dcgan and balanced_softmax, which are outside protocol v2) -> baseline with the 3 extra training seeds ->
 # analyze.py with the seed-noise floor. The baseline CNN stands in for the backbones.
+# diffusion_sd is not in this list: it has its own, short smoke test (tests/smoke_sd.sh, tiny random pipeline).
 set -e
 cd "$(dirname "$0")/.."
 PY=${PYTHON:-python}
