@@ -9,15 +9,33 @@ import pandas as pd
 import pytest
 
 import stats
-from config import BUDGET_STRATEGIES, CLASSES, Config, DEFAULT_FULL_STRATEGIES, EXTRA_TRAIN_SEEDS
-from stats import (BUDGET_FAMILY, EXTERNAL_FAMILIES, FULL_FAMILY, PLAN_FAMILIES, compare_external, compare_internal,
+from config import (BUDGET_STRATEGIES, CLASSES, Config, DEFAULT_FULL_STRATEGIES, DEFAULT_LABEL_BUDGETS,
+                    EXTRA_TRAIN_SEEDS, parse_run_name, run_name)
+from stats import (BUDGET_FAMILY, BUDGET_PAIRS, EXTERNAL_FAMILIES, FULL_FAMILY, PLAN_FAMILIES, compare_external, compare_internal,
                    decide, em_prior_adaptation, external_views, family_id, holm, meaningful, paired_test,
                    prior_correction, prior_shift_tables, scope_key, statistic, write_comparisons)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLAN = open(os.path.join(ROOT, "ANALYSIS_PLAN.md"), encoding="utf-8").read().replace("\r\n", "\n")
-ORIGINAL, AMENDMENT = PLAN.split("## Amendment 1", 1)
+ORIGINAL, AMENDMENTS = PLAN.split("## Amendment 1", 1)
+# Amendment 2: the three label budgets and the conditions of the label-budget arm
+AMENDMENT, AMENDMENT_2 = AMENDMENTS.split("## Amendment 2", 1)
+BUDGET_RUNS = [run_name(s, b) for b in DEFAULT_LABEL_BUDGETS for s in BUDGET_STRATEGIES]   # every condition, every budget
 C = len(CLASSES)
+
+
+def amendment_2_row(family):
+    line = next(l for l in AMENDMENT_2.splitlines() if l.startswith(f"| {family} "))
+    return [c.strip() for c in line.strip("|").split("|")]
+
+
+def pairs_of(comparisons):
+    """[('a', 'ref'), ('b', 'ref'), ...] from the text "`a`, `b` vs `ref`; ..." of a family row."""
+    pairs = []
+    for group in comparisons.split(";"):
+        left, right = group.split(" vs ")
+        pairs += [(s, re.findall(r"`(\w+)`", right)[0]) for s in re.findall(r"`(\w+)`", left)]
+    return pairs
 
 
 def onehot(pred):
@@ -63,13 +81,10 @@ def test_holm_families_match_the_analysis_plan():
     assert FULL_FAMILY == [(stats.REPLACED.get(s, s), "baseline") for s in conds[:-1]] and len(FULL_FAMILY) == 8
     assert PLAN_FAMILIES["F1"]["size"] == int(size) == 32 == len(FULL_FAMILY) * int(backbones)
 
+    # F2: the row of the tag (9 comparisons at one budget, 27) is replaced by Amendment 2 (the next test)
     name, comparisons, backbones, size = plan_row("F2")
-    pairs = []
-    for group in comparisons.split(";"):                      # "`a`, `b` vs `ref`"
-        left, right = group.split(" vs ")
-        pairs += [(s, re.findall(r"`(\w+)`", right)[0]) for s in re.findall(r"`(\w+)`", left)]
-    assert name == "F2 label-budget, internal" and pairs == BUDGET_FAMILY
-    assert PLAN_FAMILIES["F2"]["size"] == int(size) == 27 == len(BUDGET_FAMILY) * int(backbones)
+    assert name == "F2 label-budget, internal" and len(pairs_of(comparisons)) == 9 and int(size) == 27
+    assert "This replaces the row F2 of section 6 (9 comparisons, 27)" in " ".join(AMENDMENT_2.split())
 
     for fam, data, metric, phrase in (("E1", "isic2019", "macro_f1", "Delta macro-F1"),
                                       ("E2", "ph2", "mel_auc", "Delta melanoma AUC")):
@@ -79,9 +94,51 @@ def test_holm_families_match_the_analysis_plan():
         assert (f["data"], f["metric"], f["pairs"], f["size"]) == (data, metric, FULL_FAMILY, int(size))
         assert EXTERNAL_FAMILIES[data] == metric and stats.family_id(data) == fam
     assert list(PLAN_FAMILIES) == ["F1", "F2", "E1", "E2"]    # the plan pre-registers these four and no other
-    assert len(FULL_FAMILY) * len(Config().models) == 32 and len(BUDGET_FAMILY) * len(Config().budget_models) == 27
+    assert len(FULL_FAMILY) * len(Config().models) == 32 and len(BUDGET_FAMILY) * len(Config().budget_models) == 45
     assert EXTRA_TRAIN_SEEDS == [1, 2, 3] and DEFAULT_FULL_STRATEGIES[0] == "baseline"
     assert stats.N_BOOT == 2000 and "2000 resamples" in ORIGINAL and stats.ALPHA == 0.05
+
+
+def test_label_budget_family_is_the_one_of_amendment_2():
+    """Amendment 2: three budgets, 5 comparisons at each (against the reference of the same budget), 3
+    backbones: F2 is one family of 45, read from the text of the amendment."""
+    name, comparisons, budgets, backbones, size = amendment_2_row("F2")
+    assert name == "F2 label-budget, internal" and "each at the same budget" in comparisons
+    assert pairs_of(comparisons) == BUDGET_PAIRS and len(BUDGET_PAIRS) == 5
+    assert int(budgets) == len(DEFAULT_LABEL_BUDGETS) == 3 and int(backbones) == len(Config().budget_models) == 3
+    assert BUDGET_FAMILY == [(run_name(s, b), run_name(ref, b)) for b in DEFAULT_LABEL_BUDGETS for s, ref in BUDGET_PAIRS]
+    assert PLAN_FAMILIES["F2"]["pairs"] is BUDGET_FAMILY
+    assert PLAN_FAMILIES["F2"]["size"] == int(size) == 45 == len(BUDGET_PAIRS) * int(budgets) * int(backbones)
+    for s, ref in BUDGET_FAMILY:                              # never across budgets
+        assert parse_run_name(s)[1] == parse_run_name(ref)[1]
+    text = " ".join(AMENDMENT_2.split())
+    for phrase in ("10 %, 25 % and 50 %", "nothing is compared across budgets", "F2 is one family over the three budgets",
+                   "stays one family per external set (EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt)",
+                   "half the budget, and not from less than 5 % of the training fold", "6 query rounds of equal size",
+                   "end with the same number of labelled images", "whole lesions are drawn class by class from the "
+                   "training fold only", "`<condition>_b<percent>`", "(45 each)",
+                   "`st_cwl`, `fixmatch` (without distribution alignment), `al_lc` and `al_cwl` are no longer conditions of the protocol",
+                   "no label-budget condition is trained with extra seeds", "over the last 128 batches",
+                   "no result of a real run existed when this was written",
+                   "the tag `analysis-plan-v2` still points to the text of sections 1 to 9",
+                   # distribution alignment as in ReMixMatch (A2.2), the way fixmatch.py does it
+                   "Normalize(q x p(y) / p~(y))", "The 128 entries start uniform",
+                   "a batch is aligned with the mean of the batches before it",
+                   "the class frequencies of the labelled subset of the training fold at that budget",
+                   "It is not uniform", "Both terms of the ratio get 1e-6 added",
+                   "the aligned probabilities are not sharpened"):
+        assert phrase in text, phrase
+    # an amendment made before any real experiment, worded as Amendment 1, not a deviation
+    assert AMENDMENT_2.startswith(" (2026-12-01, before any real experiment was run)")
+    assert "Deviation 2" not in PLAN and "deviation" not in AMENDMENT_2.lower()
+    assert [h for h in re.findall(r"^### (Deviation \d+)", PLAN, re.M)] == ["Deviation 1"]
+    assert re.findall(r"^### (A2\.\d) ", AMENDMENT_2, re.M) == ["A2.1", "A2.2", "A2.3", "A2.4", "A2.5"]
+    import fixmatch
+    assert fixmatch.DA_EPS == 1e-6
+    cfg = Config()
+    assert (cfg.al_initial_share, cfg.al_min_initial_fraction, cfg.al_rounds, cfg.fixmatch_da_window) == (0.5, 0.05, 6, 128)
+    assert "(5 %, 12.5 % and 25 % for the three budgets)" in text
+    assert [cfg.al_initial_fraction(b) for b in DEFAULT_LABEL_BUDGETS] == [0.05, 0.125, 0.25]
 
 
 def test_diffusion_sd_takes_the_place_of_diffusion_in_every_full_label_family():
@@ -96,13 +153,18 @@ def test_diffusion_sd_takes_the_place_of_diffusion_in_every_full_label_family():
         assert stats.family_pairs(fam) is FULL_FAMILY and stats.family_size(fam) == 32
     # every condition has its place in the tables; those outside the protocol are described, never tested
     assert stats.CONDITIONS[:9] == stats.PROTOCOL_FULL and len(set(stats.CONDITIONS)) == len(stats.CONDITIONS)
-    assert set(stats.CONDITIONS) == set(Config().strategies) | {"diffusion", "diffusion_sd", "dcgan", "balanced_softmax"}
+    assert stats.FULL_CONDITIONS == stats.PROTOCOL_FULL + ["dcgan", "balanced_softmax", "diffusion"]
+    # the runs of the tables: the full-label conditions, then every label-budget condition at every budget
+    assert stats.CONDITIONS == stats.FULL_CONDITIONS + [run_name(s, b) for b in DEFAULT_LABEL_BUDGETS
+                                                        for s in stats.BUDGET_CONDITIONS]
+    assert set(stats.BUDGET_CONDITIONS) == set(BUDGET_STRATEGIES) and len(stats.CONDITIONS) == 12 + 11 * 3
     tested = {s for pair in FULL_FAMILY + BUDGET_FAMILY for s in pair}
     assert not tested & {"diffusion", "dcgan", "balanced_softmax"}
     import analyze
     import supplement
+    conditions = {parse_run_name(s)[0] for s in stats.CONDITIONS}
     for names in (analyze.SKEY, analyze.SNAME, supplement.SNAME):
-        assert set(stats.CONDITIONS) <= set(names)
+        assert conditions == set(names)
     assert len(set(analyze.SKEY.values())) == len(analyze.SKEY) and "diffusion_sd" in analyze.GENERATORS
     text = " ".join(AMENDMENT.split())
     assert "puts `diffusion_sd`" in text and "in the place of `diffusion` in F1, E1 and E2" in text
@@ -112,7 +174,9 @@ def test_diffusion_sd_takes_the_place_of_diffusion_in_every_full_label_family():
 
 
 def test_external_label_budget_families_are_the_ones_of_the_amendment():
-    """A1.7: EB1, EB2, EB3 = the 9 comparisons of F2 on the 3 label-budget backbones, on each external set."""
+    """A1.7: EB1, EB2, EB3 = the comparisons of F2 on the 3 label-budget backbones, on each external set
+    (EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt: one family per set, not per budget). Amendment 2: the comparisons
+    of F2 are 5 at each of the 3 budgets, so each family holds 45."""
     rows = {}
     for line in AMENDMENT.splitlines():
         cells = [c.strip() for c in line.strip("|").split("|")]
@@ -122,21 +186,26 @@ def test_external_label_budget_families_are_the_ones_of_the_amendment():
     for fam, data, metric, phrase in (("EB1", "isic2019", "macro_f1", "Delta macro-F1"),
                                       ("EB2", "ph2", "mel_auc", "Delta melanoma AUC"),
                                       ("EB3", "derm7pt", "macro_f1", "Delta macro-F1")):
-        name, comparisons, backbones, size = rows[fam]
+        name, comparisons, backbones, size = rows[fam]                    # the row of A1.7: set and statistic
         assert "the 9 comparisons of F2" in comparisons and phrase in comparisons and "label-budget" in name
         assert stats.family_id(data, regime="budget") == fam and stats.EXTERNAL_METRIC[data] == metric
         assert stats.family_pairs(fam) is BUDGET_FAMILY and stats.family_regime(fam) == "budget"
-        assert stats.family_size(fam) == int(size) == 27 == len(BUDGET_FAMILY) * int(backbones)
+        name2, comparisons2, budgets, backbones, size = amendment_2_row(fam)   # the row of Amendment 2: the size
+        assert name2 == name and phrase in comparisons2
+        assert "the 15 comparisons of F2 (5 at each budget)" in comparisons2
+        assert stats.family_size(fam) == int(size) == 45 == len(BUDGET_FAMILY) * int(backbones)
+        assert len(BUDGET_FAMILY) == 15 == len(BUDGET_PAIRS) * int(budgets)
         assert fam not in PLAN_FAMILIES
     ids = {family_id(d, s, a, "budget") for d, sites in (("isic2019", ["all", "BCN", "MSK"]), ("derm7pt", ["all"]))
            for s in sites for a in stats.PAIRED_ADJUSTMENTS}
     assert ids == {"EB1", "EB1-em", "EB1-BCN", "EB1-BCN-em", "EB1-MSK", "EB1-MSK-em", "EB3", "EB3-em"}
     for fam in ids:
         assert re.search(rf"\b{fam}\b", AMENDMENT), fam
-        assert stats.family_size(fam) == 27 and stats.family_regime(fam) == "budget"
+        assert stats.family_size(fam) == 45 and stats.family_regime(fam) == "budget"
+        assert fam in AMENDMENT_2 or fam in ("EB1", "EB3")                # the sensitivity families are named there
     assert stats.family_regime("F2") == "budget" and stats.family_regime("F1") == stats.family_regime("E1-em") == "full"
-    assert stats.EXTERNAL_REGIMES["budget"]["size"] == 27 and stats.EXTERNAL_REGIMES["full"]["size"] == 32
-    assert stats.REFERENCES == ["al_lc", "baseline", "random", "selftrain", "sup50"]
+    assert stats.EXTERNAL_REGIMES["budget"]["size"] == 45 and stats.EXTERNAL_REGIMES["full"]["size"] == 32
+    assert stats.REFERENCES == ["baseline", "random_b10", "random_b25", "random_b50", "sup_b10", "sup_b25", "sup_b50"]
     text = " ".join(AMENDMENT.split())
     for phrase in ("never replace it", "The seed-noise floor is the one of the same set",
                    "no label-budget condition is trained with extra seeds", "not counted as further gains or losses"):
@@ -167,8 +236,12 @@ def test_the_pre_registered_text_is_unchanged():
     assert PLAN.startswith(tagged)
     appended = re.findall(r"^## .*$", PLAN[len(tagged):], re.M)
     assert "## Amendment 1 (2026-12-01, before any real experiment was run)" in appended
+    assert "## Amendment 2 (2026-12-01, before any real experiment was run)" in appended
     assert set(appended) <= {"## Amendment 1 (2026-12-01, before any real experiment was run)",
+                             "## Amendment 2 (2026-12-01, before any real experiment was run)",
                              "## 10. Deviations from the plan tagged `analysis-plan-v2`"}, appended
+    # what main held before Amendment 2 (sections 1 to 10 and Amendment 1) is unchanged too: Amendment 2 is appended
+    assert PLAN.index("## Amendment 2") > PLAN.index("### A1.8") > PLAN.index("## Amendment 1") > PLAN.index("## 10. Deviations")
 
 
 # ---------------------------------------------------------------- paired bootstrap
@@ -361,13 +434,13 @@ def test_label_budget_comparisons_on_the_external_sets_form_their_own_families()
     truths = {"isic2019": fake_truth(rng, 210, sites=["BCN", "MSK"]),
               "ph2": fake_truth(rng, 60, lesions=False, classes=[CLASSES.index("mel"), CLASSES.index("nv")]),
               "derm7pt": fake_truth(rng, 90, lesions=False, classes=range(1, C))}
-    conds = stats.PROTOCOL_FULL + BUDGET_STRATEGIES
-    probs = {(d, s): fake_probs(rng, t["y"], 0.5 + 0.02 * i) for d, t in truths.items() for i, s in enumerate(conds)}
+    conds = stats.PROTOCOL_FULL + BUDGET_RUNS
+    probs = {(d, s): fake_probs(rng, t["y"], 0.5 + 0.005 * i) for d, t in truths.items() for i, s in enumerate(conds)}
     asked = []
     def get_views(d, m, s):
         asked.append((d, m, s))
-        # the second backbone has no fixmatch predictions; the third has no label-budget runs at all
-        if (m == "panderm" and s == "fixmatch") or (m == "convnext_tiny" and s in BUDGET_STRATEGIES):
+        # the second backbone has no fixmatch_da predictions at 25 %; the third has no label-budget runs at all
+        if (m == "panderm" and s == "fixmatch_da_b25") or (m == "convnext_tiny" and s in BUDGET_RUNS):
             return None
         return external_views(d, truths[d], probs[(d, s)], np.full(C, 1 / C))
     e = compare_external(get_views, ["efficientnet_b0", "convnext_tiny"], B=30,
@@ -376,24 +449,32 @@ def test_label_budget_comparisons_on_the_external_sets_form_their_own_families()
     assert set(full.family) == {"E1", "E1-em", "E1-BCN", "E1-BCN-em", "E1-MSK", "E1-MSK-em", "E2", "E3", "E3-em"}
     assert set(budget.family) == {f.replace("E", "EB", 1) for f in set(full.family)}
     assert set(budget.model) == {"efficientnet_b0", "panderm"} and set(full.model) == {"efficientnet_b0", "convnext_tiny"}
-    assert not any(m == "convnext_tiny" and s in BUDGET_STRATEGIES for _, m, s in asked)   # only the label-budget backbones
-    for fam, g in budget.groupby("family"):
+    assert not any(m == "convnext_tiny" and s in BUDGET_RUNS for _, m, s in asked)   # only the label-budget backbones
+    # conditions outside the protocol (fixmatch, st_cwl, al_lc, al_cwl) are never asked for: they are not tested
+    assert {parse_run_name(s)[0] for _, _, s in asked if s in BUDGET_RUNS} == \
+        {"sup", "selftrain", "fixmatch_da", "random", "al_entropy", "al_bald", "al_coreset"}
+    for fam, g in budget.groupby("family"):                   # a family is an external set, over all three budgets
         eff = g[g.model == "efficientnet_b0"]
         assert list(zip(eff.strategy, eff.reference)) == BUDGET_FAMILY, fam
-        assert len(g[g.model == "panderm"]) == 8 and "fixmatch" not in set(g[g.model == "panderm"].strategy)
+        assert eff.groupby("label_budget").size().to_dict() == {0.10: 5, 0.25: 5, 0.50: 5}, fam
+        for r in g.itertuples():                              # each comparison against the reference of its own budget
+            assert parse_run_name(r.strategy)[1] == parse_run_name(r.reference)[1] == r.label_budget
+        assert len(g[g.model == "panderm"]) == 14 and "fixmatch_da_b25" not in set(g[g.model == "panderm"].strategy)
         assert not g.pre_registered.any()
+    assert full.label_budget.isna().all()
     assert set(budget[budget.family == "EB1-MSK-em"].floor_scope) == {"isic2019/MSK/em"}        # the floor of the set
     assert set(budget[budget.family == "EB2"].floor_scope) == {"ph2"} and set(budget[budget.family == "EB2"].metric) == {"mel_auc"}
-    # the same conditions under two references are two comparisons with their own bootstrap seed
-    two = budget[(budget.family == "EB1") & (budget.model == "efficientnet_b0") & (budget.strategy == "st_cwl")]
-    assert list(two.reference) == ["sup50", "selftrain"] and two.delta.nunique() == 2
+    # the same condition at two budgets is two comparisons, each with its own reference and bootstrap seed
+    two = budget[(budget.family == "EB1") & (budget.model == "efficientnet_b0")
+                 & budget.strategy.isin(["al_bald_b10", "al_bald_b50"])]
+    assert list(two.reference) == ["random_b10", "random_b50"] and two.delta.nunique() == 2
     floors = {(m, scope): 0.01 for m in ("efficientnet_b0", "convnext_tiny", "panderm") for scope in set(e.floor_scope)}
     d = decide(e, floors)
-    assert set(d[d.regime == "budget"].family_size) == {27} and set(d[d.regime == "full"].family_size) == {32}
+    assert set(d[d.regime == "budget"].family_size) == {45} and set(d[d.regime == "full"].family_size) == {32}
     g = d[d.family == "EB3"]
-    assert g.p_boot_holm.values == pytest.approx(holm(g.p_boot.values, 27))                   # 17 of 27 are there
+    assert g.p_boot_holm.values == pytest.approx(holm(g.p_boot.values, 45))                   # 29 of 45 are there
     assert stats.gaps(d, {"default": 2, "budget": 2}) == [
-        f"family {fam}: 17 of 18 comparisons (runs or external predictions are missing)"
+        f"family {fam}: 29 of 30 comparisons (runs or external predictions are missing)"
         for fam in ("EB1", "EB1-em", "EB1-BCN", "EB1-BCN-em", "EB1-MSK", "EB1-MSK-em", "EB2", "EB3", "EB3-em")]
     assert compare_external(get_views, ["efficientnet_b0"], B=5).regime.unique().tolist() == ["full"]   # no budget backbone
 
@@ -414,21 +495,22 @@ def test_every_comparison_table_gets_holm_within_its_family_and_the_meaningful_c
     y = np.tile(np.arange(C), 60)
     ids = np.array([f"i{i}" for i in range(len(y))])
     les = np.array([f"HAM_{i // 2}" for i in range(len(y))])
-    pooled = {s: dict(probs=fake_probs(rng, y, 0.5 + 0.02 * i), y=y, image_id=ids, lesion_id=les)
+    pooled = {s: dict(probs=fake_probs(rng, y, 0.5 + 0.005 * i), y=y, image_id=ids, lesion_id=les)
               for i, s in enumerate(stats.CONDITIONS)}
-    i = decide(compare_internal(lambda m, s: pooled[s], lambda m, s: s != "fixmatch", ["efficientnet_b0"],
+    i = decide(compare_internal(lambda m, s: pooled[s], lambda m, s: s != "fixmatch_da_b25", ["efficientnet_b0"],
                                 ["efficientnet_b0"], B=40), {("efficientnet_b0", "internal"): 0.01})
     assert set(i.family) == {"F1", "F2"} and i.pre_registered.all() and set(i.bootstrap_unit) == {"lesion"}
     assert dict(zip(i.family, i.regime)) == {"F1": "full", "F2": "budget"}
     assert "diffusion_sd" in set(i.strategy) and not {"diffusion", "dcgan", "balanced_softmax"} & set(i.strategy)
-    assert len(i[i.family == "F1"]) == 8 and len(i[i.family == "F2"]) == 8          # fixmatch is incomplete: not tested
-    assert set(i[i.family == "F2"].family_size) == {27} and set(i[i.family == "F1"].family_size) == {32}
+    assert len(i[i.family == "F1"]) == 8 and len(i[i.family == "F2"]) == 14         # fixmatch_da_b25 is incomplete: not tested
+    assert set(i[i.family == "F2"].family_size) == {45} and set(i[i.family == "F1"].family_size) == {32}
+    assert i[i.family == "F2"].groupby("label_budget").size().to_dict() == {0.10: 5, 0.25: 4, 0.50: 5}
     paths = write_comparisons(str(tmp_path), i, d)
     assert sorted(os.path.basename(p) for p in paths.values()) == ["comparisons_external.csv", "comparisons_internal.csv"]
     for p in paths.values():
         t = pd.read_csv(p)
         for col in ("family", "delta", "lo", "hi", "p_boot", "p_boot_holm", "p_mcnemar", "p_mcnemar_holm",
-                    "bootstrap_unit", "floor", "meaningful"):
+                    "bootstrap_unit", "floor", "meaningful", "label_budget"):
             assert col in t.columns, (p, col)
         assert t.meaningful.dtype == bool
     assert write_comparisons(str(tmp_path / "x"), pd.DataFrame(), pd.DataFrame()) == {}
@@ -453,7 +535,7 @@ def test_gaps_name_families_with_missing_comparisons_or_without_a_floor(external
 
 def test_prior_shift_table_reports_raw_em_and_oracle_for_every_site(external_tables):
     _, get_views, _ = external_tables
-    shift, priors = prior_shift_tables(get_views, ["efficientnet_b0"], ["baseline", "cwl", "sup50"])
+    shift, priors = prior_shift_tables(get_views, ["efficientnet_b0"], ["baseline", "cwl", "sup_b50"])
     assert set(zip(shift.dataset, shift.site)) == {("isic2019", "all"), ("isic2019", "BCN"), ("isic2019", "MSK"),
                                                     ("derm7pt", "all")}
     assert set(shift.strategy) == {"baseline", "cwl"} and "ph2" not in set(shift.dataset)

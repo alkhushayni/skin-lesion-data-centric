@@ -18,14 +18,18 @@ is computed from the labels of the training images of the fold (ctx.s["train"]) 
   diffusion            + synthetic minority images from one class-conditional DDPM per fold, trained from
                        scratch (diffusion.py); replaced by diffusion_sd
   balanced_softmax     balanced softmax (Ren et al. 2020); the same loss as logit_adjusted_loss with tau = 1
-Label-budget regime (50 % of the training fold labelled):
-  sup50       supervised on the 50 % labelled subset                     (reference for selftrain, st_cwl, fixmatch)
-  selftrain   iterative pseudo-labelling of the other 50 %
-  st_cwl      selftrain with class-weighted loss                          (combination)
-  fixmatch    FixMatch on the same labelled / unlabelled split
-  random      random queries from 20 % to 50 % labelled                    (reference for all active learning)
-  al_lc / al_entropy / al_bald / al_coreset   active learning with least-confidence, entropy, BALD, core-set
-  al_cwl      al_lc with class-weighted loss                               (combination)
+Label-budget regime (ANALYSIS_PLAN.md, Amendment 2): every condition is run at each budget of
+cfg.label_budget (10 %, 25 %, 50 % of the training fold labelled; whole lesions drawn per class, data.py):
+  sup          supervised on the labelled subset of the budget          (reference for the semi-supervised ones)
+  selftrain    iterative pseudo-labelling of the other training images, starting from sup of the same budget
+  fixmatch_da  FixMatch with distribution alignment (ReMixMatch) on the same labelled / unlabelled split
+  random       random queries from half the budget (at least 5 % of the training fold) up to the budget, in 6
+               equal rounds                                              (reference for all active learning)
+  al_entropy / al_bald / al_coreset   active learning with entropy, BALD, core-set; same start and rounds
+ kept in the code, not part of protocol v2:
+  fixmatch     FixMatch without distribution alignment
+  st_cwl       selftrain with class-weighted loss
+  al_lc        active learning with least confidence;  al_cwl   al_lc with class-weighted loss
 """
 import dataclasses
 import os
@@ -33,8 +37,8 @@ import os
 import numpy as np
 import torch
 
-from config import CLASSES, MODELS, FULL_STRATEGIES
-from data import ImageSet, train_transform, eval_transform
+from config import CLASSES, MODELS, FULL_STRATEGIES, budget_tag
+from data import ImageSet, subset_key, train_transform, eval_transform
 from losses import Criterion, class_priors, class_weights_from, posthoc_logit_adjust
 from metrics import compute_metrics, binary_melanoma_metrics
 from models import build_model, use_normed_head, freeze_all_but_head, reset_head
@@ -196,26 +200,29 @@ def run_posthoc_la(ctx, tag):
 
 
 # ======================================================================= semi-supervised
-def run_sup50(ctx, tag):
-    L = ctx.s["sup50_labelled"]
+def run_sup(ctx, tag, budget):
+    L = ctx.s[subset_key(budget, "labelled")]
     model, hist, sec = train_model(ctx.new_model(), ctx.train_set(L), ctx.val_ds, ctx.cfg, tag=tag)
-    torch.save(model.state_dict(), ctx.state_path("sup50"))
-    return _result(ctx, model, hist, sec, extras=dict(n_labelled=int(len(L))))
+    torch.save(model.state_dict(), ctx.state_path(f"sup_{budget_tag(budget)}"))
+    return _result(ctx, model, hist, sec, extras=dict(n_labelled=int(len(L)), label_budget=float(budget)))
 
 
-def _load_sup50(ctx, tag):
+def _load_sup(ctx, tag, budget):
+    """The trained sup of this backbone, fold and budget (retrained only if its weights were not kept)."""
     model = ctx.new_model()
-    if os.path.exists(ctx.state_path("sup50")):
-        model.load_state_dict(torch.load(ctx.state_path("sup50"), map_location="cpu"))
+    path = ctx.state_path(f"sup_{budget_tag(budget)}")
+    if os.path.exists(path):
+        model.load_state_dict(torch.load(path, map_location="cpu"))
         return model.to(ctx.cfg.device), 0.0
-    model, _, sec = train_model(model, ctx.train_set(ctx.s["sup50_labelled"]), ctx.val_ds, ctx.cfg, tag=tag + " init")
+    model, _, sec = train_model(model, ctx.train_set(ctx.s[subset_key(budget, "labelled")]), ctx.val_ds, ctx.cfg,
+                                tag=tag + " init")
     return model, sec
 
 
-def run_selftrain(ctx, tag, cwl=False):
+def run_selftrain(ctx, tag, budget, cwl=False):
     cfg = ctx.cfg
-    L, U = ctx.s["sup50_labelled"], ctx.s["sup50_unlabelled"]
-    model, total_sec = _load_sup50(ctx, tag)
+    L, U = ctx.s[subset_key(budget, "labelled")], ctx.s[subset_key(budget, "unlabelled")]
+    model, total_sec = _load_sup(ctx, tag, budget)
     best_val = compute_metrics(ctx.y[ctx.s["val"]], predict(model, ctx.val_ds, cfg))["macro_f1"]
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     _, m0 = ctx.evaluate(model)
@@ -248,7 +255,8 @@ def run_selftrain(ctx, tag, cwl=False):
             best_state = {k: t.detach().cpu().clone() for k, t in model.state_dict().items()}
     model.load_state_dict(best_state)                             # iteration chosen on validation only
     return _result(ctx, model, {}, total_sec,
-                   extras=dict(rounds=rounds, selected_iteration=best_iter, threshold=cfg.st_threshold, cwl=cwl))
+                   extras=dict(rounds=rounds, selected_iteration=best_iter, threshold=cfg.st_threshold, cwl=cwl,
+                               n_labelled=int(len(L)), label_budget=float(budget)))
 
 
 def _f1(y, p, c):
@@ -257,22 +265,41 @@ def _f1(y, p, c):
     return 2 * tp / d if d else 0.0
 
 
-def run_fixmatch(ctx, tag):
+def run_fixmatch(ctx, tag, budget, distribution_alignment=False):
+    """FixMatch on the labelled / unlabelled split of the budget. With distribution alignment (fixmatch_da)
+    the target distribution is the class prior of the labelled subset: labelled training images only."""
     from fixmatch import train_fixmatch
-    L, U = ctx.s["sup50_labelled"], ctx.s["sup50_unlabelled"]
-    model, hist, sec = train_fixmatch(ctx.new_model(), ctx.train_set(L), ctx.images, U, ctx.val_ds, ctx.cfg, tag=tag)
-    return _result(ctx, model, hist, sec, extras=dict(threshold=ctx.cfg.fixmatch_threshold, mu=ctx.cfg.fixmatch_mu))
+    L, U = ctx.s[subset_key(budget, "labelled")], ctx.s[subset_key(budget, "unlabelled")]
+    prior = class_priors(ctx.y[L], C) if distribution_alignment else None
+    model, hist, sec = train_fixmatch(ctx.new_model(), ctx.train_set(L), ctx.images, U, ctx.val_ds, ctx.cfg, tag=tag,
+                                      target_prior=prior)
+    extras = dict(threshold=ctx.cfg.fixmatch_threshold, mu=ctx.cfg.fixmatch_mu, n_labelled=int(len(L)),
+                  label_budget=float(budget), distribution_alignment=distribution_alignment)
+    if distribution_alignment:
+        extras.update(target_prior=[float(p) for p in prior], da_window=ctx.cfg.fixmatch_da_window)
+    return _result(ctx, model, hist, sec, extras=extras)
 
 
 # ======================================================================= active learning
-def _al_initial(ctx, tag):
-    """Model trained on the 20 % seed pool; shared by every query strategy so all start identically."""
-    path = ctx.state_path("al_init")
+def al_targets(n_initial, n_train, budget, rounds):
+    """Number of labelled images after each query round: `rounds` equal steps from the images active learning
+    starts with to round(budget x n_train). It depends on the fold and the budget only, so `random` and
+    every criterion label the same number of images in every round. (If the start already holds the budget,
+    which happens on tiny data only, nothing is queried.)"""
+    target = max(n_initial, int(round(budget * n_train)))
+    return [n_initial + int(round(r * (target - n_initial) / rounds)) for r in range(1, rounds + 1)]
+
+
+def _al_initial(ctx, tag, budget):
+    """Model trained on the images active learning starts from at this budget; shared by every query
+    strategy, so all start identically."""
+    path = ctx.state_path(f"al_init_{budget_tag(budget)}")
     model = ctx.new_model()
     if os.path.exists(path):
         model.load_state_dict(torch.load(path, map_location="cpu"))
         return model.to(ctx.cfg.device), 0.0
-    model, _, sec = train_model(model, ctx.train_set(ctx.s["al_initial"]), ctx.val_ds, ctx.cfg, tag=tag + " init")
+    model, _, sec = train_model(model, ctx.train_set(ctx.s[subset_key(budget, "al_initial")]), ctx.val_ds, ctx.cfg,
+                                tag=tag + " init")
     torch.save(model.state_dict(), path)
     return model, sec
 
@@ -312,23 +339,27 @@ def acquire(ctx, model, L, pool, k, method, rng):
     return np.argsort(-score, kind="stable")[:k]
 
 
-def run_query_loop(ctx, tag, method, cwl=False):
-    """method: random | lc | entropy | bald | coreset. Oracle = HAM10000 ground truth (simulated)."""
+def run_query_loop(ctx, tag, budget, method, cwl=False):
+    """method: random | lc | entropy | bald | coreset. Oracle = HAM10000 ground truth (simulated).
+    Starts from the al_initial subset of the budget (whole lesions) and queries single images of the pool
+    (the rest of the training fold) in cfg.al_rounds equal rounds up to the budget."""
     cfg = ctx.cfg
     rng = np.random.default_rng(cfg.seed + ctx.fold)
     n_train = len(ctx.s["train"])
-    target = int(round(cfg.label_budget * n_train))
-    q = max(1, int(round(cfg.al_query_fraction * n_train)))
-    L, pool = list(ctx.s["al_initial"]), np.array(ctx.s["al_pool"])
-    model, sec = _al_initial(ctx, tag)
+    initial = ctx.s[subset_key(budget, "al_initial")]
+    L, pool = list(initial), np.array(ctx.s[subset_key(budget, "al_pool")])
+    targets = al_targets(len(L), n_train, budget, cfg.al_rounds)
+    model, sec = _al_initial(ctx, tag, budget)
     total_sec = sec
     _, m = ctx.evaluate(model)
     curve = [dict(round=0, n_labelled=len(L), frac_labelled=len(L) / n_train, test_accuracy=m["accuracy"],
                   test_macro_f1=m["macro_f1"], queried_per_class=None)]
     r = 0
-    while len(L) < target and len(pool):
+    for target in targets:
+        k = min(target - len(L), len(pool))
+        if k <= 0:
+            continue
         r += 1
-        k = min(q, target - len(L), len(pool))
         pick = acquire(ctx, model, L, pool, k, method, rng)
         chosen = pool[pick]
         L.extend(chosen.tolist())
@@ -345,29 +376,35 @@ def run_query_loop(ctx, tag, method, cwl=False):
                           test_macro_f1=m["macro_f1"],
                           queried_per_class={CLASSES[c]: int((ctx.y[chosen] == c).sum()) for c in range(C)}))
     return _result(ctx, model, {}, total_sec,
-                   extras=dict(curve=curve, n_labelled=len(L), query_size=q, rounds=r, method=method, cwl=cwl,
-                               initial_labelled=len(ctx.s["al_initial"]), init_seconds=sec))
+                   extras=dict(curve=curve, n_labelled=len(L), query_size=(len(L) - len(initial)) / max(r, 1),
+                               rounds=r, method=method, cwl=cwl, initial_labelled=len(initial), init_seconds=sec,
+                               label_budget=float(budget), target_labelled=targets[-1]))
 
 
 QUERY = {"random": ("random", False), "al_lc": ("lc", False), "al_entropy": ("entropy", False),
          "al_bald": ("bald", False), "al_coreset": ("coreset", False), "al_cwl": ("lc", True)}
 
 
-def run(ctx, strategy, tag, synth=None):
+def run(ctx, strategy, tag, synth=None, budget=None):
+    """One run. `budget` (a share of the training fold) is needed by the label-budget conditions only."""
     if strategy == "crt":
         return run_crt(ctx, tag)
     if strategy == "posthoc_la":
         return run_posthoc_la(ctx, tag)
     if strategy in FULL_STRATEGIES:
         return run_full(ctx, tag, strategy, synth)
-    if strategy == "sup50":
-        return run_sup50(ctx, tag)
+    if budget is None:
+        raise ValueError(f"{strategy}: a label-budget condition needs its budget")
+    if strategy == "sup":
+        return run_sup(ctx, tag, budget)
     if strategy == "selftrain":
-        return run_selftrain(ctx, tag)
+        return run_selftrain(ctx, tag, budget)
     if strategy == "st_cwl":
-        return run_selftrain(ctx, tag, cwl=True)
+        return run_selftrain(ctx, tag, budget, cwl=True)
     if strategy == "fixmatch":
-        return run_fixmatch(ctx, tag)
+        return run_fixmatch(ctx, tag, budget)
+    if strategy == "fixmatch_da":
+        return run_fixmatch(ctx, tag, budget, distribution_alignment=True)
     if strategy in QUERY:
-        return run_query_loop(ctx, tag, *QUERY[strategy])
+        return run_query_loop(ctx, tag, budget, *QUERY[strategy])
     raise ValueError(strategy)

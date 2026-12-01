@@ -121,6 +121,8 @@ def test_tables_are_read_from_the_analysis_files_and_absent_sources_are_named(re
         assert value in cells, value
     header = next(t for t in text_of(os.path.join(out, "Supplementary_Material.docx"))[2].tables
                   if t.rows[0].cells[0].text == "Family" and t.rows[0].cells[1].text == "Set")
-    assert [c.text for c in header.rows[0].cells][-4:] == ["Bootstrap unit", "Seed-noise floor", "Meaningful",
-                                                          "p (McNemar, Holm)"]
-    assert [row.cells[-2].text for row in header.rows[1:]] == ["yes", "no"]
+    assert [c.text for c in header.rows[0].cells][-5:] == ["Bootstrap unit", "Seed-noise floor", "Meaningful",
+                                                          "p (McNemar, Holm)", "Label budget"]
+    assert [row.cells[-3].text for row in header.rows[1:]] == ["yes", "no"]
+    # full-label comparisons (and a comparison file written before the budgets existed) have no budget
+    assert [row.cells[-1].text for row in header.rows[1:]] == ["–", "–"]

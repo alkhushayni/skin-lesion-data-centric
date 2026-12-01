@@ -8,7 +8,7 @@ import pytest
 import data
 import strategies as S
 from config import CLASSES
-from data import check_no_leakage, fold_splits
+from data import check_no_leakage, fold_splits, subset_key
 from losses import class_priors, class_weights_from, posthoc_logit_adjust
 from run_experiments import run_order
 
@@ -119,7 +119,8 @@ def test_leakage_check_stops_on_a_shared_lesion(tiny, pair):
 def test_leakage_check_stops_on_a_budget_subset_outside_the_training_fold(tiny):
     images, meta, cfg, folds, splits = tiny
     leaky = dict(splits)
-    leaky["al_pool"] = np.append(splits["al_pool"], splits["test"][0])
+    key = subset_key(0.25, "al_pool")
+    leaky[key] = np.append(splits[key], splits["test"][0])
     with pytest.raises(AssertionError, match="leakage"):
         check_no_leakage(meta, leaky)
 
@@ -148,6 +149,6 @@ def test_leakage_check_survives_python_optimised_mode():
 
 def test_dependent_conditions_run_after_their_source():
     assert run_order(["crt", "posthoc_la", "baseline", "cwl"]) == ["baseline", "crt", "posthoc_la", "cwl"]
-    assert run_order(["selftrain", "sup50"]) == ["sup50", "selftrain"]
+    assert run_order(["selftrain", "sup"]) == ["sup", "selftrain"]
     assert run_order(["baseline", "cwl", "crt"]) == ["baseline", "cwl", "crt"]
     assert run_order(["crt"]) == ["crt"]

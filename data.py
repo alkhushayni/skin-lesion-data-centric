@@ -11,7 +11,7 @@ from sklearn.model_selection import StratifiedGroupKFold
 from torch.utils.data import Dataset
 from torchvision.transforms import v2 as T
 
-from config import CLASSES
+from config import CLASSES, budget_tag
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -77,7 +77,9 @@ def grouped_holdout(idx, meta, fraction, seed):
 
 
 def sample_lesions(idx, meta, fraction, seed):
-    """Choose whole lesions, class by class, until ~fraction of the images in idx are selected."""
+    """Choose whole lesions, class by class, until ~fraction of the images in idx are selected.
+    The lesions of a class are taken in an order that depends on the seed only, so with one seed the
+    selection for a smaller fraction is part of the selection for a larger one."""
     rng = np.random.default_rng(seed)
     idx = np.asarray(idx)
     sub = meta.iloc[idx]
@@ -98,37 +100,60 @@ def sample_lesions(idx, meta, fraction, seed):
     return idx[mask], idx[~mask]
 
 
+BUDGET_PARTS = ("labelled", "unlabelled", "al_initial", "al_pool")
+
+
+def subset_key(budget, part):
+    """Name of a label-budget subset in the splits of a fold: 'b10_labelled', 'b25_al_pool', ..."""
+    assert part in BUDGET_PARTS, part
+    return f"{budget_tag(budget)}_{part}"
+
+
 def fold_splits(meta, folds, k, cfg):
-    """All index sets for fold k: train / val / test plus the 50 % labelled subset and the AL seed pool."""
+    """All index sets for fold k: train / val / test and, for every label budget of cfg.label_budget, the
+    labelled subset with the unlabelled rest (semi-supervised conditions) and the subset active learning
+    starts from with its pool. Every budget subset is drawn from the training fold only, as whole lesions
+    class by class; the labelled subset of a smaller budget is part of that of a larger one."""
     seed = cfg.seed + k
     test = np.where(folds == k)[0]
     rest = np.where(folds != k)[0]
     train, val = grouped_holdout(rest, meta, cfg.val_fraction, seed)
-    labelled50, unlabelled50 = sample_lesions(train, meta, cfg.label_budget, seed)
-    al_init, al_pool = sample_lesions(train, meta, cfg.al_initial_fraction, seed + 1000)
-    s = dict(train=train, val=val, test=test, sup50_labelled=labelled50, sup50_unlabelled=unlabelled50,
-             al_initial=al_init, al_pool=al_pool)
+    s = dict(train=train, val=val, test=test)
+    if len({budget_tag(b) for b in cfg.label_budget}) != len(cfg.label_budget):
+        raise ValueError(f"label_budget holds a budget twice: {cfg.label_budget}")
+    for b in cfg.label_budget:
+        s[subset_key(b, "labelled")], s[subset_key(b, "unlabelled")] = sample_lesions(train, meta, b, seed)
+        s[subset_key(b, "al_initial")], s[subset_key(b, "al_pool")] = sample_lesions(
+            train, meta, cfg.al_initial_fraction(b), seed + 1000)
     check_no_leakage(meta, s)
     return s
 
 
 def check_no_leakage(meta, s):
-    """Stop the run if a lesion appears in two of train / val / test, or if a label-budget subset leaves
-    the training fold. Raised explicitly, so `python -O` cannot switch the check off."""
+    """Stop the run if a lesion appears in two of train / val / test, or if a label-budget subset (every
+    other entry of the splits) leaves the training fold or shares a lesion with the validation or test
+    images. Raised explicitly, so `python -O` cannot switch the check off."""
     les = {n: set(meta.lesion_id.iloc[s[n]]) for n in ("train", "val", "test")}
     for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
         both = les[a] & les[b]
         if both:
             raise AssertionError(f"leakage: {len(both)} lesions are in both {a} and {b}, e.g. {sorted(both)[:3]}")
     train = set(np.asarray(s["train"]).tolist())
-    for n in ("sup50_labelled", "sup50_unlabelled", "al_initial", "al_pool"):
-        if n in s and not set(np.asarray(s[n]).tolist()) <= train:
+    for n in s:
+        if n in les:
+            continue
+        if not set(np.asarray(s[n]).tolist()) <= train:
             raise AssertionError(f"leakage: {n} holds images outside the training fold")
+        if set(meta.lesion_id.iloc[s[n]]) & (les["val"] | les["test"]):
+            raise AssertionError(f"leakage: {n} shares a lesion with the validation or test images")
 
 
 def save_splits(meta, splits, path):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    json.dump({n: list(meta.image_id.iloc[v]) for n, v in splits.items()}, open(path, "w"))
+    """Write the image ids of every index set of a fold. Processes that share an output folder may run
+    different label budgets: the sets of this process are added to the file, those of the others stay."""
+    from runinfo import locked_update_json
+    new = {n: list(meta.image_id.iloc[v]) for n, v in splits.items()}
+    locked_update_json(path, lambda old: {**old, **new})
 
 
 # ---------------------------------------------------------------- transforms + datasets

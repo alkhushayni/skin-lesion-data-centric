@@ -22,13 +22,18 @@ DEFAULT_FULL_STRATEGIES = ["baseline", "cwl", "focal", "oversample", "diffusion_
                            "ldam_drw", "crt", "posthoc_la"]                                 # protocol v2
 EXTRA_FULL_STRATEGIES = ["dcgan", "balanced_softmax", "diffusion"]   # kept in the code, not part of protocol v2
 FULL_STRATEGIES = DEFAULT_FULL_STRATEGIES + EXTRA_FULL_STRATEGIES
-BUDGET_STRATEGIES = ["sup50", "selftrain", "st_cwl", "fixmatch",
-                     "random", "al_lc", "al_entropy", "al_bald", "al_coreset", "al_cwl"]
+# label-budget regime (ANALYSIS_PLAN.md, Amendment 2): every condition is run once per budget of
+# Config.label_budget; the run of a condition at a budget is named <condition>_b<percent> (run_name)
+DEFAULT_BUDGET_STRATEGIES = ["sup", "selftrain", "fixmatch_da",
+                             "random", "al_entropy", "al_bald", "al_coreset"]               # protocol v2
+EXTRA_BUDGET_STRATEGIES = ["st_cwl", "fixmatch", "al_lc", "al_cwl"]  # kept in the code, not part of protocol v2
+BUDGET_STRATEGIES = DEFAULT_BUDGET_STRATEGIES + EXTRA_BUDGET_STRATEGIES
 STRATEGIES = FULL_STRATEGIES + BUDGET_STRATEGIES           # every name the runner accepts
-DEFAULT_STRATEGIES = DEFAULT_FULL_STRATEGIES + BUDGET_STRATEGIES
+DEFAULT_STRATEGIES = DEFAULT_FULL_STRATEGIES + DEFAULT_BUDGET_STRATEGIES
 AL_STRATEGIES = ["random", "al_lc", "al_entropy", "al_bald", "al_coreset", "al_cwl"]
-# a condition that starts from the result of another one (the runner orders them)
-REQUIRES = {"crt": "baseline", "posthoc_la": "baseline", "selftrain": "sup50", "st_cwl": "sup50"}
+# a condition that starts from the result of another one (the runner orders them; within one budget)
+REQUIRES = {"crt": "baseline", "posthoc_la": "baseline", "selftrain": "sup", "st_cwl": "sup"}
+DEFAULT_LABEL_BUDGETS = [0.10, 0.25, 0.50]                 # protocol v2: shares of the images of the training fold
 
 # hyper-parameters selected on validation data of fold 0 (scripts/select_lr.py); ties go to the smaller value
 LR_CANDIDATES = [1e-4, 3e-5, 1e-5]
@@ -38,12 +43,44 @@ SELECTED_HPARAMS = ["lr", "focal_gamma", "ldam_max_margin"]
 EXTRA_TRAIN_SEEDS = [1, 2, 3]                              # seed-noise floor (ANALYSIS_PLAN.md section 7)
 
 
+# ---------------------------------------------------------------- names of the label-budget runs
+def budget_tag(budget):
+    """0.10 -> 'b10', 0.25 -> 'b25', 0.5 -> 'b50'. A budget is a whole percentage of the training fold."""
+    pct = round(100 * float(budget))
+    if not 0 < pct <= 100 or abs(100 * float(budget) - pct) > 1e-6:
+        raise ValueError(f"label budget {budget!r}: must be a whole percentage above 0 and at most 1 (0.10, 0.25, ...)")
+    return f"b{pct:02d}"
+
+
+def run_name(strategy, budget=None):
+    """Name of a run and of its result files: the condition, and for a label-budget condition the budget
+    ('al_bald' at 0.10 -> 'al_bald_b10'). A full-label condition has no budget."""
+    if strategy in BUDGET_STRATEGIES:
+        if budget is None:
+            raise ValueError(f"'{strategy}' is a label-budget condition: its run name needs the budget")
+        return f"{strategy}_{budget_tag(budget)}"
+    return strategy
+
+
+def parse_run_name(name):
+    """('al_bald_b10') -> ('al_bald', 0.10); a full-label condition -> (name, None). A name that is neither
+    (also a label-budget condition without its budget, as written before the budgets existed) -> (None, None)."""
+    if name in FULL_STRATEGIES:
+        return name, None
+    head, _, tag = str(name).rpartition("_b")
+    if (head in BUDGET_STRATEGIES and tag.isdigit() and 2 <= len(tag) <= 3 and 0 < int(tag) <= 100
+            and budget_tag(int(tag) / 100) == f"b{tag}"):
+        return head, int(tag) / 100
+    return None, None
+
+
 @dataclass
 class Config:
     # ---------------- data ----------------
     data_dir: str = "data/HAM10000"          # HAM10000_metadata.csv + image folders
     isic2019_dir: str = ""                   # external test 1: ISIC 2019 training set (non-HAM images are used)
     ph2_dir: str = ""                        # external test 2: PH2
+    derm7pt_dir: str = ""                    # external test 3: Derm7pt ("" = the environment variable DERM7PT_DIR)
     cache_dir: str = "cache"
     image_size: int = 224
     n_folds: int = 5                         # lesion-grouped, stratified K-fold cross-validation
@@ -98,9 +135,11 @@ class Config:
     quality_samples: int = 200               # generated images per class for FID / KID / SSIM
 
     # ---------------- label-budget experiments ----------------
-    label_budget: float = 0.50
-    al_initial_fraction: float = 0.20
-    al_query_fraction: float = 0.05
+    # every label-budget condition is run at each budget (share of the images of the training fold)
+    label_budget: List[float] = field(default_factory=lambda: list(DEFAULT_LABEL_BUDGETS))
+    al_initial_share: float = 0.5            # active learning starts from this share of the budget ...
+    al_min_initial_fraction: float = 0.05    # ... and not from less than this share of the training fold
+    al_rounds: int = 6                       # equal query rounds from the start to the budget
     al_epochs_per_round: int = 10
     bald_mc_samples: int = 10
     st_threshold: float = 0.90
@@ -110,6 +149,7 @@ class Config:
     fixmatch_mu: int = 2                     # unlabelled : labelled images per batch
     fixmatch_lambda: float = 1.0
     fixmatch_epochs: int = 50
+    fixmatch_da_window: int = 128            # fixmatch_da: batches in the moving average of the model's predictions
 
     # ---------------- what to run ----------------
     models: List[str] = field(default_factory=lambda: list(DEFAULT_MODELS))
@@ -123,6 +163,10 @@ class Config:
     def run_seed(self):
         """Seed of everything except the splits: equals `seed` for the main runs (train_seed = 0)."""
         return self.seed + 100000 * self.train_seed
+
+    def al_initial_fraction(self, budget):
+        """Share of the training fold that active learning starts from at this budget."""
+        return max(self.al_initial_share * budget, self.al_min_initial_fraction)
 
     def to_dict(self):
         return asdict(self)
