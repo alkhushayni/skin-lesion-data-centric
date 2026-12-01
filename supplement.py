@@ -9,6 +9,8 @@ from docx.shared import Pt, Cm
 
 from config import CLASSES, STRATEGIES, MODELS
 from models import DISPLAY_NAMES
+from runinfo import read_process_configs, config_differences
+
 
 def _fix_settings(doc):
     from docx.oxml.ns import qn as _qn
@@ -18,7 +20,9 @@ def _fix_settings(doc):
 
 
 SNAME = {"baseline": "Baseline", "cwl": "Class-weighted loss", "focal": "Focal loss", "oversample": "Oversampling",
-         "dcgan": "DCGAN aug.", "diffusion": "Diffusion aug.", "sup50": "Supervised (50%)", "selftrain": "Self-training",
+         "dcgan": "DCGAN aug.", "diffusion": "Diffusion aug.", "logit_adjusted_loss": "Logit-adjusted loss",
+         "ldam_drw": "LDAM-DRW", "crt": "Classifier re-training", "posthoc_la": "Post-hoc logit adj.",
+         "balanced_softmax": "Balanced softmax", "sup50": "Supervised (50%)", "selftrain": "Self-training",
          "st_cwl": "Self-training + CWL", "fixmatch": "FixMatch", "random": "Random sampling", "al_lc": "AL: least conf.",
          "al_entropy": "AL: entropy", "al_bald": "AL: BALD", "al_coreset": "AL: core-set", "al_cwl": "AL: least conf. + CWL"}
 
@@ -73,12 +77,26 @@ def write_supplement(out, df, edf, pcf, cdf, res_dir):
             for r in pcf.itertuples()])
 
     if cdf is not None and not cdf.empty:
-        doc.add_heading("Table S3. All paired comparisons (Δ = condition − reference; Holm-adjusted within each family)", 2)
-        _table(doc, ["Family", "Model", "Condition", "Reference", "ΔMacro-F1 [95% CI]", "p (bootstrap)", "ΔAccuracy [95% CI]",
-                     "p (McNemar)"],
+        doc.add_heading("Table S3. All paired comparisons (Δ = condition − reference; Holm-adjusted within each family; "
+                        "'counts' = Holm-adjusted bootstrap p < 0.05 and |Δ| above the seed-noise floor)", 2)
+        fl = lambda r: "–" if pd.isna(r.floor) else f"{r.floor:.3f}"
+        _table(doc, ["Family", "Model", "Condition", "Reference", "ΔMacro-F1 [95% CI]", "p (bootstrap)", "Seed-noise floor",
+                     "Counts", "ΔAccuracy [95% CI]", "p (McNemar)"],
                [[r.family, DISPLAY_NAMES[r.model], SNAME[r.strategy], SNAME[r.reference],
-                 f"{r.d_macro_f1:+.3f} [{r.f1_lo:+.3f}, {r.f1_hi:+.3f}]", f"{r.p_boot_holm:.3g}",
+                 f"{r.d_macro_f1:+.3f} [{r.f1_lo:+.3f}, {r.f1_hi:+.3f}]", f"{r.p_boot_holm:.3g}", fl(r),
+                 "yes" if r.counts else "no",
                  f"{r.d_acc:+.3f} [{r.acc_lo:+.3f}, {r.acc_hi:+.3f}]", f"{r.p_mcnemar_holm:.3g}"] for r in cdf.itertuples()])
+
+    ep = os.path.join(out, "comparisons_external.csv")
+    if os.path.exists(ep):
+        e = pd.read_csv(ep)
+        doc.add_heading("Table S3b. External comparisons against the baseline (ensemble of the five fold models; "
+                        "ISIC 2019: Δ macro-F1, PH2: Δ melanoma AUC; Holm-adjusted within each external family)", 2)
+        fl = lambda r: "–" if pd.isna(r.floor) else f"{r.floor:.3f}"
+        _table(doc, ["External set", "Statistic", "Model", "Condition", "Δ [95% CI]", "p (bootstrap)", "Seed-noise floor",
+                     "Counts"],
+               [[r.family, r.metric, DISPLAY_NAMES[r.model], SNAME[r.strategy], f"{r.delta:+.3f} [{r.lo:+.3f}, {r.hi:+.3f}]",
+                 f"{r.p_boot_holm:.3g}", fl(r), "yes" if r.counts else "no"] for r in e.itertuples()])
 
     if edf is not None and not edf.empty:
         doc.add_heading("Table S4. External test performance for every architecture and condition", 2)
@@ -106,11 +124,21 @@ def write_supplement(out, df, edf, pcf, cdf, res_dir):
                [[r.param, r.value, DISPLAY_NAMES.get(r.model, r.model), SNAME.get(r.strategy, r.strategy),
                  f"{r['mean']:.3f} ± {0 if pd.isna(r['std']) else r['std']:.3f}"] for _, r in g.iterrows()])
 
-    cp = os.path.join(res_dir, "config.json")
-    if os.path.exists(cp):
+    recs = read_process_configs(res_dir)
+    if recs:
         doc.add_heading("Table S6. Complete configuration used for the reported runs", 2)
-        cfg = json.load(open(cp))
-        _table(doc, ["Setting", "Value"], [[k, str(v)] for k, v in cfg.items()])
+        doc.add_paragraph(f"{len(recs)} processes wrote a record. Settings shared by all of them are listed once; "
+                          "what each process ran follows.")
+        per_process = ("models", "budget_models", "strategies", "folds")
+        shared = {k: v for k, v in recs[0].get("config", {}).items() if k not in per_process}
+        _table(doc, ["Setting", "Value"], [[k, str(v)] for k, v in shared.items()])
+        diff = config_differences(recs)
+        if diff:
+            doc.add_paragraph("Settings that differ between processes: " + "; ".join(f"{k}: {v}" for k, v in diff.items()))
+        _table(doc, ["Record", "Git commit", "Models", "Label-budget models", "Conditions", "Folds", "Selected hyper-parameters"],
+               [[r["_file"], str(r.get("git_commit"))[:12] + (" (modified)" if r.get("git_dirty") else ""),
+                 ", ".join(r.get("models", [])), ", ".join(r.get("budget_models", [])), ", ".join(r.get("strategies", [])),
+                 ", ".join(map(str, r.get("folds", []))), json.dumps(r.get("hparams", {}))] for r in recs])
 
     for name, cap in (("learning_curves", "Figure S1. Training and validation curves under baseline training (first fold)."),
                       ("confusion", "Figure S2. Normalized confusion matrix of the best architecture under baseline training."),
