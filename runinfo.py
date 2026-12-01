@@ -55,6 +55,8 @@ def write_process_config(out_dir, cfg, extra=None):
     rec = dict(git_commit=commit, git_dirty=dirty, code_sha256=code_digest(), models=list(cfg.models),
                budget_models=list(cfg.budget_models), strategies=list(cfg.strategies), folds=list(cfg.folds),
                hostname=socket.gethostname(), pid=os.getpid(), started_utc=stamp, argv=list(sys.argv),
+               # the Derm7pt folder is not a Config field yet (external.py reads DERM7PT_DIR): record it here
+               derm7pt_dir=getattr(cfg, "derm7pt_dir", "") or os.environ.get("DERM7PT_DIR", ""),
                config=cfg.to_dict())
     rec.update(extra or {})
     path = os.path.join(out_dir, f"config_{host}_{os.getpid()}_{stamp}.json")

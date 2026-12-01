@@ -6,7 +6,7 @@ analyze.py wrote to <results>/analysis/ or from the per-process configuration re
 Table -> source: S1 per_run_metrics.csv · S2 per_class_f1.csv · S3 comparisons_internal.csv ·
 S4 external_metrics.csv · S5 sensitivity.csv · S6 every <results>/config_*.json (one block per process) ·
 S7 comparisons_external.csv · S8 external_prior_shift.csv · S9 external_sets.csv · S10 seed_noise.csv ·
-S11 hyperparameter_selection.csv. A table whose source is missing is left out and named on the console.
+S11 hyperparameter_selection.csv · S12 external_priors.csv. A table whose source is missing is left out and named on the console.
 """
 import argparse
 import os
@@ -71,7 +71,7 @@ def _read(out, name, missing):
 
 
 _num = lambda v, f="{:.3f}": "–" if pd.isna(v) else f.format(v)
-_ci = lambda r: f"{r.delta:+.3f} [{r.lo:+.3f}, {r.hi:+.3f}]"
+_ci = lambda r: f"{r.delta:+.3f} [–]" if pd.isna(r.lo) else f"{r.delta:+.3f} [{r.lo:+.3f}, {r.hi:+.3f}]"
 _model = lambda m: DISPLAY_NAMES.get(m, m)
 _yes = lambda v: "yes" if bool(v) else "no"
 
@@ -84,6 +84,7 @@ def write_supplement(out, res_dir):
     edf, shift = _read(out, "external_metrics.csv", missing), _read(out, "external_prior_shift.csv", missing)
     sets, floors = _read(out, "external_sets.csv", missing), _read(out, "seed_noise.csv", missing)
     sens, hsel = _read(out, "sensitivity.csv", missing), _read(out, "hyperparameter_selection.csv", missing)
+    priors = _read(out, "external_priors.csv", missing)
     if df is None:
         raise SystemExit(f"{os.path.join(out, 'per_run_metrics.csv')} not found: run analyze.py first")
 
@@ -189,10 +190,13 @@ def write_supplement(out, res_dir):
                         "the probabilities as predicted, after EM prior adaptation on the unlabelled external images "
                         "(Saerens et al., 2002) and after correction with the true external class frequencies (oracle), "
                         "for the whole set and per site", 2)
+        em = lambda r, col: "–" if col not in shift.columns or pd.isna(getattr(r, col)) else getattr(r, col)
         _table(doc, ["Set", "Site", "Model", "Condition", "n", "Classes", "Macro-F1 as predicted", "Macro-F1 EM-adapted",
-                     "Macro-F1 oracle priors"],
+                     "Macro-F1 oracle priors", "EM iterations", "EM stopping rule met"],
                [[DNAME.get(r.dataset, r.dataset), r.site, _model(r.model), SNAME.get(r.strategy, r.strategy), r.n,
-                 len(str(r.classes).split()), _num(r.macro_f1_raw), _num(r.macro_f1_em), _num(r.macro_f1_oracle)]
+                 len(str(r.classes).split()), _num(r.macro_f1_raw), _num(r.macro_f1_em), _num(r.macro_f1_oracle),
+                 em(r, "em_iterations") if em(r, "em_iterations") == "–" else int(em(r, "em_iterations")),
+                 em(r, "em_converged") if em(r, "em_converged") == "–" else _yes(em(r, "em_converged"))]
                 for r in shift.itertuples()])
 
     if sets is not None:
@@ -215,6 +219,21 @@ def write_supplement(out, res_dir):
         _table(doc, ["Model", "Hyper-parameter", "Value", "Validation macro-F1", "Best epoch"],
                [[_model(r.model), r.hyperparameter, f"{r.value:g}", f"{r.val_macro_f1:.3f}", r.best_epoch]
                 for r in hsel.itertuples()])
+
+    if priors is not None:
+        doc.add_heading("Table S12. Class priors of the prior-shift analysis: the true class frequencies of each external "
+                        "set and site, and per architecture and condition the source prior (mean out-of-fold "
+                        "probability on HAM10000) and the prior estimated by EM on the unlabelled external images", 2)
+        rows = []
+        for (d, site), g in priors.groupby(["dataset", "site"], sort=False):
+            first = g.groupby("class", sort=False).true_prior.first()
+            rows.append([DNAME.get(d, d), site, "–", "–", "true"] + [f"{first[c]:.3f}" for c in CLASSES])
+            for (m, s), h in g.groupby(["model", "strategy"], sort=False):
+                h = h.set_index("class")
+                for col, label in (("source_prior", "source"), ("em_prior", "EM estimate")):
+                    rows.append([DNAME.get(d, d), site, _model(m), SNAME.get(s, s), label]
+                                + [f"{h[col][c]:.3f}" for c in CLASSES])
+        _table(doc, ["Set", "Site", "Model", "Condition", "Prior"] + CLASSES, rows)
 
     for name, cap in (("learning_curves", "Figure S1. Training and validation curves under baseline training (first fold)."),
                       ("confusion", "Figure S2. Normalized confusion matrix of the best architecture under baseline training."),

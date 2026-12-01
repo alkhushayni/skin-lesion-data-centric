@@ -61,10 +61,13 @@ pc = read("process_configs.csv")
 check(sorted(set(pc.record)) == records and len(records) >= 1, "process_configs.csv lists every record")
 doc = Document(os.path.join(out, "Supplementary_Material.docx"))
 heads = [p.text for p in doc.paragraphs]
-for n in (1, 2, 3, 4, 6, 7, 8, 9, 10, 11):
+for n in (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12):
     check(any(h.startswith(f"Table S{n}.") for h in heads), f"Table S{n} in the supplement")
-check([h.split(": ", 1)[1] for h in heads if h.startswith("Process ")] == records, "Table S6: one block per process")
+blocks = [h.split(": ", 1)[1] for h in heads if h.startswith("Process ")]      # in the order the processes started
+check(sorted(blocks) == records and len(set(blocks)) == len(blocks), "Table S6: one block per process")
 values = json.load(open(os.path.join(out, "values.json"), encoding="utf-8"))
+gaps = json.load(open(os.path.join(out, "analysis_gaps.json")))
+check(gaps == [], f"no family with missing comparisons or floors: {gaps}")
 for key in ("ECMP_ISIC2019_CWL_CNN", "ECMP_ISIC2019_BCN_EM_CWL_CNN", "ECMP_DERM7PT_CWL_CNN", "ECMP_PH2_CWL_CNN",
             "PS_ISIC2019_ALL_ORACLE_BASE_CNN", "CMP_CWLvsBASE_CNN", "FLOOR_CNN", "FLOOR_ISIC2019_MSK_EM_CNN",
             "N_EXT_ISIC2019_BCN", "N_PROCESSES"):

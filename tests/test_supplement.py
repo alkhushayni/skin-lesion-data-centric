@@ -104,9 +104,17 @@ def test_tables_are_read_from_the_analysis_files_and_absent_sources_are_named(re
                        **{c: 10 for c in CLASSES})]).to_csv(os.path.join(out, "external_sets.csv"), index=False)
     pd.DataFrame([dict(model="panderm", scope="isic2019/BCN/em", metric="macro_f1", seed1=0.51, seed2=0.52, seed3=0.50,
                        floor=0.02)]).to_csv(os.path.join(out, "seed_noise.csv"), index=False)
-    paragraphs, cells, _ = text_of(write_supplement(out, res))
-    for n in (1, 3, 6, 7, 8, 9, 10):
+    pd.DataFrame([dict(dataset="derm7pt", site="all", model="panderm", strategy="cwl", **{"class": c}, source_prior=0.125,
+                       em_prior=0.0625 + 0.001 * j, true_prior=0.0 if c == "akiec" else 0.1666)
+                  for j, c in enumerate(CLASSES)]).to_csv(os.path.join(out, "external_priors.csv"), index=False)
+    paragraphs, cells, doc = text_of(write_supplement(out, res))
+    for n in (1, 3, 6, 7, 8, 9, 10, 12):
         assert any(p.startswith(f"Table S{n}.") for p in paragraphs), n
+    s8 = next(t for t in doc.tables if t.rows[0].cells[-1].text == "EM stopping rule met")
+    assert [c.text for c in s8.rows[1].cells][-2:] == ["30", "yes"]    # iterations and whether EM met its rule
+    s12 = next(t for t in doc.tables if [c.text for c in t.rows[0].cells][:5][-1] == "Prior")
+    assert [row.cells[4].text for row in s12.rows[1:]] == ["true", "source", "EM estimate"]
+    assert [c.text for c in s12.rows[1].cells][5:7] == ["0.000", "0.167"] and s12.rows[3].cells[6].text == "0.064"
     assert not any(p.startswith("Table S2.") or p.startswith("Table S5.") for p in paragraphs)
     for value in ("E1-BCN-em", "+0.042 [+0.010, +0.070]", "EM-adapted", "lesion, else image", "melanoma AUC",
                   "0.411", "0.455", "0.472", "2903", "isic2019/BCN/em", "Derm7pt"):

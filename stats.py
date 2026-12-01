@@ -138,10 +138,13 @@ def paired_test(a, b, B=N_BOOT, seed=0, metric="macro_f1", classes=None):
         d_acc[r] = ((w * ca).sum() - (w * cb).sum()) / w.sum()
     d_stat = d_stat[~np.isnan(d_stat)]
     sa, sb = statistic(y, qa, metric, None, classes), statistic(y, qb, metric, None, classes)
+    if len(d_stat):
+        lo, hi = np.percentile(d_stat, 2.5), np.percentile(d_stat, 97.5)
+        p_boot = max(min(1.0, 2 * min((d_stat <= 0).mean(), (d_stat >= 0).mean())), 1 / B)
+    else:                                   # the statistic exists in no resample (melanoma AUC of one class)
+        lo, hi, p_boot = np.nan, np.nan, 1.0
     return dict(n=len(y), n_clusters=len(uniq), bootstrap_unit=unit, lesion_id_coverage=cover,
-                stat_strategy=sa, stat_reference=sb, delta=sa - sb,
-                lo=np.percentile(d_stat, 2.5), hi=np.percentile(d_stat, 97.5),
-                p_boot=max(min(1.0, 2 * min((d_stat <= 0).mean(), (d_stat >= 0).mean())), 1 / B),
+                stat_strategy=sa, stat_reference=sb, delta=sa - sb, lo=lo, hi=hi, p_boot=p_boot,
                 d_acc=ca.mean() - cb.mean(), acc_lo=np.percentile(d_acc, 2.5), acc_hi=np.percentile(d_acc, 97.5),
                 n01=n01, n10=n10, p_mcnemar=mcnemar_exact(n01, n10))
 
@@ -183,6 +186,24 @@ def decide(cdf, floors):
     cdf["floor"] = [floors.get((r.model, r.floor_scope), np.nan) for r in cdf.itertuples()]
     cdf["meaningful"] = [meaningful(r.delta, r.p_boot_holm, r.floor) for r in cdf.itertuples()]
     return cdf
+
+
+def gaps(cdf, n_backbones):
+    """What a decided comparison table lacks: one line per family with fewer comparisons than its pairs x
+    the backbones that were run (n_backbones: {family: number}, 'default' for the others), or with
+    comparisons that have no seed-noise floor (nothing in them can be meaningful)."""
+    notes = []
+    if cdf is None or cdf.empty:
+        return notes
+    for fam, g in cdf.groupby("family", sort=False):
+        pairs = PLAN_FAMILIES[fam]["pairs"] if fam in PLAN_FAMILIES else FULL_FAMILY
+        want = len(pairs) * n_backbones.get(fam, n_backbones["default"])
+        if len(g) < want:
+            notes.append(f"family {fam}: {len(g)} of {want} comparisons (runs or external predictions are missing)")
+        no_floor = sorted(set(g[g.floor.isna()].model))
+        if no_floor:
+            notes.append(f"family {fam}: no seed-noise floor for {', '.join(no_floor)}; nothing is counted there")
+    return notes
 
 
 # ------------------------------------------------------------------ prior shift
@@ -337,14 +358,18 @@ def prior_shift_tables(get_views, models, strategies):
 
 
 def write_comparisons(out, internal, external):
-    """comparisons_internal.csv and comparisons_external.csv (a table that is empty is not written)."""
+    """comparisons_internal.csv and comparisons_external.csv. A table that is empty is not written, and the
+    file of an earlier analysis is removed, so the supplement never shows comparisons that no longer exist."""
     lead = ID_COLS + ["n", "n_clusters", "bootstrap_unit", "lesion_id_coverage", "stat_strategy", "stat_reference",
                       "delta", "lo", "hi", "p_boot", "p_boot_holm", "family_size", "floor", "meaningful"]
     paths = {}
     for name, df in (("internal", internal), ("external", external)):
+        path = os.path.join(out, f"comparisons_{name}.csv")
         if df is None or df.empty:
+            if os.path.exists(path):
+                os.remove(path)
             continue
         cols = [c for c in lead if c in df.columns] + [c for c in df.columns if c not in lead]
-        paths[name] = os.path.join(out, f"comparisons_{name}.csv")
-        df[cols].to_csv(paths[name], index=False)
+        paths[name] = path
+        df[cols].to_csv(path, index=False)
     return paths

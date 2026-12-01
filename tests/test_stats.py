@@ -124,6 +124,17 @@ def test_paired_bootstrap_detects_a_real_difference_and_not_a_copy():
     assert same["delta"] == 0 and same["p_boot"] == 1.0 and same["p_mcnemar"] == 1.0
 
 
+def test_a_set_with_one_class_gives_no_interval_instead_of_a_crash():
+    """Melanoma AUC does not exist without both classes (e.g. a label file read wrongly): no interval, p = 1."""
+    rng = np.random.default_rng(0)
+    y = np.full(40, CLASSES.index("nv"))
+    ids = np.array([f"i{i}" for i in range(40)])
+    A, B = (dict(probs=rng.dirichlet(np.ones(C), size=40), y=y, image_id=ids, lesion_id=ids) for _ in range(2))
+    t = paired_test(A, B, 50, seed=0, metric="mel_auc")
+    assert np.isnan(t["lo"]) and np.isnan(t["hi"]) and np.isnan(t["delta"]) and t["p_boot"] == 1.0
+    assert not meaningful(t["delta"], 1.0, 0.01)
+
+
 def test_exact_mcnemar_is_the_binomial_test_on_the_discordant_pairs():
     from scipy.stats import binom
     assert stats.mcnemar_exact(2, 9) == pytest.approx(2 * binom.cdf(2, 11, 0.5))
@@ -310,6 +321,23 @@ def test_every_comparison_table_gets_holm_within_its_family_and_the_meaningful_c
             assert col in t.columns, (p, col)
         assert t.meaningful.dtype == bool
     assert write_comparisons(str(tmp_path / "x"), pd.DataFrame(), pd.DataFrame()) == {}
+    # a later analysis without external comparisons removes the old file: the supplement cannot show stale rows
+    assert write_comparisons(str(tmp_path), i, pd.DataFrame()) == {"internal": paths["internal"]}
+    assert os.path.exists(paths["internal"]) and not os.path.exists(paths["external"])
+
+
+def test_gaps_name_families_with_missing_comparisons_or_without_a_floor(external_tables):
+    _, _, e = external_tables
+    full = decide(e, {("efficientnet_b0", scope): 0.02 for scope in set(e.floor_scope)})
+    assert stats.gaps(full, {"default": 1}) == [] and stats.gaps(pd.DataFrame(), {"default": 1}) == []
+    two = stats.gaps(full, {"default": 2})                               # a second backbone has no external predictions
+    assert len(two) == full.family.nunique() and "family E1: 8 of 16 comparisons" in two[0]
+    part = decide(e[~((e.family == "E3") & (e.strategy == "crt"))],     # Derm7pt missing for one condition, and no
+                  {("efficientnet_b0", s): 0.02 for s in set(e.floor_scope) if not s.startswith("derm7pt")})   # seed runs
+    notes = stats.gaps(part, {"default": 1})
+    assert notes == ["family E3: 7 of 8 comparisons (runs or external predictions are missing)",
+                     "family E3: no seed-noise floor for efficientnet_b0; nothing is counted there",
+                     "family E3-em: no seed-noise floor for efficientnet_b0; nothing is counted there"]
 
 
 def test_prior_shift_table_reports_raw_em_and_oracle_for_every_site(external_tables):

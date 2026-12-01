@@ -34,8 +34,8 @@ from metrics import compute_metrics, binary_melanoma_metrics, confusion
 from models import DISPLAY_NAMES
 from runinfo import read_process_configs, config_differences, process_config_table
 from stats import (BUDGET_FAMILY, EXTERNAL_METRIC, FULL_FAMILY, PAIRED_ADJUSTMENTS, compare_external,
-                   compare_internal, decide, external_views, prior_shift_tables, scope_key, statistic,
-                   view_statistic, write_comparisons)
+                   compare_internal, decide, external_views, family_id, gaps, prior_shift_tables, scope_key,
+                   statistic, view_statistic, write_comparisons)
 
 C = len(CLASSES)
 MEL = CLASSES.index("mel")
@@ -305,8 +305,10 @@ def main():
     for (m, scope), f in floors.items():
         V[f"FLOOR_{MKEY[m]}" if scope == "internal" else f"FLOOR_{scope.replace('/', '_').upper()}_{MKEY[m]}"] = f"{f:.3f}"
     V["N_FLOOR_MODELS"] = str(sum(1 for m in models if (m, "internal") in floors))
-    if len(floors) == 0:
-        print("no seed-noise runs (--seed-noise): by the decision rule no gain or loss is counted")
+    no_floor = [m for m in models if (m, "internal") not in floors]
+    if no_floor:
+        print(f"no complete seed-noise runs (--seed-noise) for {', '.join(no_floor)}: by the decision rule no gain "
+              f"or loss is counted for {'them' if len(no_floor) > 1 else 'it'}")
 
     # ---------------- paired comparisons (stats.py): internal families F1 full-label and F2 label-budget
     pooled_of = {}
@@ -327,6 +329,17 @@ def main():
         return ensemble_views(runs, m, s, name, truths.get(name), n_folds)
     ecdf = decide(compare_external(get_views, models, a.bootstrap), floors)
     write_comparisons(out, cdf, ecdf)
+    # what is missing is said aloud: a set that was not predicted (e.g. Derm7pt without DERM7PT_DIR), a family
+    # with fewer comparisons than planned, comparisons without a seed-noise floor
+    notes = gaps(cdf, {"default": len(models), "F2": len(budget_models)}) + gaps(ecdf, {"default": len(models)})
+    for name in EXTERNAL_METRIC:
+        if ecdf.empty or not (ecdf.dataset == name).any():
+            notes.append(f"family {family_id(name)}: not run, this results folder has no complete predictions for "
+                         f"the external set '{name}'")
+    V["N_ANALYSIS_GAPS"] = str(len(notes))
+    json.dump(notes, open(os.path.join(out, "analysis_gaps.json"), "w"), indent=1)
+    for note in notes:
+        print("WARNING:", note)
     shift, priors = prior_shift_tables(get_views, models, strategies)
     shift.to_csv(os.path.join(out, "external_prior_shift.csv"), index=False)
     priors.to_csv(os.path.join(out, "external_priors.csv"), index=False)

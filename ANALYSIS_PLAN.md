@@ -222,13 +222,14 @@ amendment. What it adds is reported next to them and never replaces them.
   others, as section 6 says; every comparison table has a column `bootstrap_unit` (`lesion`, `image`
   or `lesion+image`) and the share of images with a lesion identifier.
 - Every non-HAM image gets a site, BCN (BCN20000) or MSK. Rule 1, wherever a `lesion_id` exists: its
-  prefix (`BCN_` is BCN, `MSK` followed by anything is MSK). Rule 2, for images without `lesion_id`: the
-  image name (`_downsampled` in the name, or a number below ISIC_0024306, the first HAM10000 image, is
+  prefix (`BCN_` is BCN, `MSK` followed by anything is MSK). Rule 2, for images without `lesion_id` or
+  with another prefix: the image name (`_downsampled` in the name, or a number below ISIC_0024306, the first HAM10000 image, is
   MSK; a number above ISIC_0034320, the last HAM10000 image, is BCN). The loader prints how many images
   each rule placed, how often the two rules agree where both apply, and the images per site and class.
   An image that neither rule places is `unknown`: it stays in E1 and is in no per-site analysis.
-- If a non-HAM image carries a HAM10000 `lesion_id`, the loader reports the number. Such images stay in
-  the set (section "Data" defines it by image) and are named as a limitation.
+- If a non-HAM image carries a HAM10000 `lesion_id`, the loader reports the number. Such images get the
+  site `HAM`, stay in the set (the paragraph "Data" defines it by image), are in no per-site analysis and
+  are named as a limitation.
 
 ### A1.2 Derm7pt as a third external test set
 
@@ -283,7 +284,8 @@ with this choice the adaptation leaves predictions on data without shift unchang
 (Alexandari et al. 2020). The probabilities are not re-calibrated before the adaptation. The priors
 are estimated once per set (or site) from the ensemble probabilities and are held fixed in the
 bootstrap, so the interval does not include the uncertainty of the prior estimate. The estimated, the
-source and the true priors are reported.
+source and the true priors are reported. If runs or seed runs lack the predictions of an external set,
+the analysis names the families with missing comparisons or without a floor; nothing is counted there.
 
 The paired comparisons of E1 and E3 are run under (a) and under (b). PH2 (E2, melanoma AUC of two
 classes) has no prior-shift analysis.

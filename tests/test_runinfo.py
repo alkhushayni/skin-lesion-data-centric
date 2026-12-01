@@ -42,6 +42,18 @@ def test_two_processes_keep_two_configuration_files(tmp_path):
     assert config_differences(recs) == {}                     # models and folds may differ between processes
 
 
+def test_the_derm7pt_folder_is_part_of_the_record(tmp_path, monkeypatch):
+    """external.py reads the folder from DERM7PT_DIR while Config has no field for it: the record names it."""
+    monkeypatch.setenv("DERM7PT_DIR", "data/Derm7pt")
+    write_process_config(str(tmp_path / "with"), Config())
+    monkeypatch.delenv("DERM7PT_DIR")
+    write_process_config(str(tmp_path / "without"), Config())
+    assert read_process_configs(str(tmp_path / "with"))[0]["derm7pt_dir"] == "data/Derm7pt"
+    assert read_process_configs(str(tmp_path / "without"))[0]["derm7pt_dir"] == ""
+    rows = runinfo.process_config_table(read_process_configs(str(tmp_path / "with")))
+    assert dict(record=rows[0]["record"], setting="derm7pt_dir", value="data/Derm7pt") in rows
+
+
 def test_a_record_is_never_replaced(tmp_path, monkeypatch):
     cfg = Config()
     first = write_process_config(str(tmp_path), cfg)
