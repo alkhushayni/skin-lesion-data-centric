@@ -19,18 +19,25 @@ python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Script
 pip install -r requirements.txt                           # install the CUDA build of torch for your GPU first
 ```
 
-Data (put each in its own folder; any sub-folder layout works):
+Data (put each in its own folder; any sub-folder layout works). [datasets.json](datasets.json) is the one place that
+holds these names, the files each folder must contain and the number of images; `pipeline.py`, `run_all.sh` and
+`kaggle_run.py` check every folder against it before anything runs and stop with a message that names the data set.
 
-| Dataset | Where to get it | Folder |
-|---|---|---|
-| HAM10000 | https://doi.org/10.7910/DVN/DBW86T (or Kaggle "skin-cancer-mnist-ham10000") | `data/HAM10000/` with `HAM10000_metadata.csv` + images |
-| ISIC 2019 (external) | https://challenge.isic-archive.com/data/ → 2019 training images + ground truth + `ISIC_2019_Training_Metadata.csv` (its `lesion_id` gives the bootstrap cluster and, with the image name, the site BCN / MSK) | `data/ISIC2019/` with `ISIC_2019_Training_GroundTruth.csv` + `ISIC_2019_Training_Metadata.csv` + `ISIC_2019_Training_Input/` |
-| PH2 (external) | https://www.fc.up.pt/addi/ph2%20database.html | `data/PH2/` with `PH2_dataset.txt` + `PH2 Dataset images/` |
-| Derm7pt (external, Amendment 1) | https://derm.cs.sfu.ca (request form); a copy with the `release_v0` layout is on Kaggle as `menakamohanakumar/derm7pt` (third-party upload, licence not stated) | `data/Derm7pt/` with `release_v0/meta/meta.csv` + `release_v0/images/`; pass it with `--derm7pt-dir` (without the option the environment variable `DERM7PT_DIR` is used) |
+| Dataset | Where to get it | Kaggle input dataset | Local folder |
+|---|---|---|---|
+| HAM10000 | https://doi.org/10.7910/DVN/DBW86T | `kmader/skin-cancer-mnist-ham10000` | `data/HAM10000/` with `HAM10000_metadata.csv` + the 10,015 images |
+| ISIC 2019 (external) | https://challenge.isic-archive.com/data/ → 2019 training images + ground truth + `ISIC_2019_Training_Metadata.csv` (its `lesion_id` gives the bootstrap cluster and, with the image name, the site BCN / MSK) | `andrewmvd/isic-2019` | `data/ISIC2019/` with `ISIC_2019_Training_GroundTruth.csv` + `ISIC_2019_Training_Metadata.csv` + `ISIC_2019_Training_Input/` (25,331 images) |
+| PH2 (external) | https://www.fc.up.pt/addi/ph2%20database.html | `kliuiev/ph2databaseaddi` | `data/PH2/` with `PH2_dataset.txt` + `PH2 Dataset images/` (200 images) |
+| Derm7pt (external, Amendment 1) | https://derm.cs.sfu.ca (request form) | `menakamohanakumar/derm7pt` (third-party upload, licence not stated) | `data/Derm7pt/` with `release_v0/meta/meta.csv` + `release_v0/images/`; pass it with `--derm7pt-dir` (without the option the environment variable `DERM7PT_DIR` is used) |
+| PanDerm_Base checkpoint | the table in https://github.com/SiyuanYan1/PanDerm | a **private** dataset that you upload yourself | any folder outside `results/`; its path is given with `--panderm-ckpt` or `PANDERM_CKPT` (see 3.1) |
+
+The three Kaggle copies of ISIC 2019, PH2 and Derm7pt were not opened while this code was written. If one of them lacks a
+file (for example `ISIC_2019_Training_Metadata.csv`), the check says so at the start of the first session.
 
 Weights: EfficientNet-B0 and ConvNeXt-Tiny (torchvision) and DINOv2 ViT-B/14 (timm, from the Hugging Face hub) are
 downloaded on first use. PanDerm is not: download `panderm_bb_data6_checkpoint-499.pth` (PanDerm_Base) from the table in
-https://github.com/SiyuanYan1/PanDerm and put it in `weights/` (or pass `--set panderm_checkpoint=<path>`); see 3.1.
+https://github.com/SiyuanYan1/PanDerm yourself and give its path (`--panderm-ckpt` or `PANDERM_CKPT` for the launchers of
+2.1; `--set panderm_checkpoint=<path>` for a single command; `weights/` is the default of a single command); see 3.1.
 Stable Diffusion 1.5 (condition `diffusion_sd`, see 3.2) is downloaded from the Hugging Face hub on first use (about 2 GB
 of half-precision files). No model weights are part of this repository.
 
@@ -109,15 +116,129 @@ top-up targets x 5 folds: 30 runs). A run is not always one training: `posthoc_l
 for 10 epochs, an active-learning run trains once per query round (6 rounds of at most 10 epochs, after one starting
 model per backbone, fold and budget that `random` and the three criteria share), `selftrain` continues the `sup` model
 of its budget for at most 5 iterations of 10 epochs. For `diffusion_sd`: one LoRA per fold (4,000 steps) and about 6,750
-synthetic images per fold. The time this takes has not been measured for protocol v2: `python kaggle_run.py --stage
-test` prints images/s per backbone and, for `diffusion_sd`, the LoRA training steps/s, the sampling images/s and the hours
-they imply per fold and for all 5 folds on the GPU at hand (see 3.2 for the estimate made without a GPU).
+synthetic images per fold. With the selection (28 trainings), the 5 folds of `diffusion_sd` and the 30 sensitivity
+runs the launcher of 2.1 counts 618 runs.
 
-**Kaggle (GPU T4 x2):** `python kaggle_run.py --stage test`, then `--stage select`, `--stage generate` (repeat until every
-fold reports "ready"), `--stage full`, `--stage budget`, `--stage seeds` (see the docstring; every stage is resumable with
-`--prev`). **`kaggle_run.py` has not been updated for the three label budgets yet:** its `--stage budget` still lists the
-conditions of the single 50 % budget (`sup50`, ...), which `run_experiments.py` no longer accepts, so that stage stops at
-once; it also does not pass a Derm7pt folder. The other stages are unchanged.
+### 2.1 The whole protocol with one launcher (`pipeline.py`)
+
+`pipeline.py` runs the steps above as eight stages, always in this order: `test`, `select`, `diffusion`, `full`,
+`budget`, `seeds`, `sensitivity`, `analyze`. `run_all.sh` (one GPU) and `kaggle_run.py` (Kaggle, 2 x T4) both call it,
+so the rules are the same on both:
+
+- **One process per GPU, each with its own runs.** A stage is a list of runs. The runs of one backbone on one fold form
+  a cell (they depend on each other: `crt` and `posthoc_la` on `baseline`, `selftrain` on `sup`, the active-learning runs
+  on one starting model). The cells that are not finished are divided over the GPU processes, largest first; no run is
+  given to two processes.
+- **Resumable.** A run is finished when its run record (`<run>.json`) and its result file (`<run>.npz`) exist and were
+  written by the code that is running now. A finished run is skipped. A finished run of other code is moved to
+  `results/stale/<time>/` (not deleted) and run again. "The code" is a fingerprint: SHA-256 over the script the stage
+  starts and every module of this repository it imports. A change to `analyze.py`, to the launchers or to this file
+  leaves every run finished; a change to `train.py` does not. `results/code_fingerprints.json` maps the `code_sha256`
+  of every process record to these fingerprints.
+- **Selection first.** `full`, `budget`, `seeds` and `sensitivity` refuse to start unless `results/lr_selection.json`
+  holds a selection, made with the current code, for every backbone they train.
+- **Configuration records.** Every runner process writes its own `config_<hostname>_<pid>_<timestamp>.json`. The
+  launcher writes none and replaces none (restoring an earlier Kaggle session never replaces a file that exists).
+- **PanDerm weights.** Read from `--panderm-ckpt` / `PANDERM_CKPT` only; never downloaded, never copied; a path inside
+  `results/` (on Kaggle: anywhere in `/kaggle/working`) is refused. The fine-tuned PanDerm weights that a run keeps for
+  a later run of its cell (`_*_state.pt`) are deleted when the stage ends. If a cell was interrupted between the two,
+  the later run trains its starting model again (`baseline_retrained` in its run record says so).
+- **Time limit** (`--hours`; 11 on Kaggle, none in `run_all.sh`). A process starts no run later than the end of the
+  session minus 15 minutes minus the length of its longest run (at most 2 h). What still runs 15 minutes before the
+  end is stopped and run again in the next session. `diffusion_sd.py` stops by itself and keeps its checkpoint and images.
+
+**One GPU (a rented RTX 4090 or A100):**
+
+```bash
+export PANDERM_CKPT=/path/outside/results/panderm_bb_data6_checkpoint-499.pth
+bash run_all.sh data/HAM10000 data/ISIC2019 data/PH2 data/Derm7pt      # all eight stages; after any stop, start it again
+git add results_release && git commit -m "Results of protocol v2" && git tag v2-results
+```
+
+One stage alone: `python pipeline.py --stage full --gpus 1 --ham-dir data/HAM10000 --isic2019-dir data/ISIC2019
+--ph2-dir data/PH2 --derm7pt-dir data/Derm7pt`. Two GPUs in one machine: `--gpus 2`. `python pipeline.py --estimate`
+needs neither data nor a GPU and prints the table below from the speeds in `results/` (assumed ones if none were measured).
+
+**Kaggle (GPU T4 x2, sessions of at most 11 h):**
+
+1. New notebook. Settings: Accelerator **GPU T4 x2**, Internet **on** (torchvision, timm and Hugging Face download the
+   ImageNet, DINOv2 and Stable Diffusion weights).
+2. Add input, the names of `datasets.json`: `kmader/skin-cancer-mnist-ham10000`, `andrewmvd/isic-2019`,
+   `kliuiev/ph2databaseaddi`, `menakamohanakumar/derm7pt`, and **your own private dataset** that holds
+   `panderm_bb_data6_checkpoint-499.pth` (Datasets → New Dataset → upload the file → keep it Private).
+3. First cell, the same in every session (the code goes to `/tmp`, so that the notebook output holds results only;
+   use one commit for the whole protocol, because runs of other run code are run again):
+
+   ```
+   !git clone https://github.com/alkhushayni/skin-lesion-data-centric.git /tmp/code
+   %cd /tmp/code
+   !git checkout <commit>
+   !pip install -q -r requirements.txt
+   %env PANDERM_CKPT=/kaggle/input/<your-private-dataset>/panderm_bb_data6_checkpoint-499.pth
+   ```
+4. Session 0: `!python kaggle_run.py --stage test`, then Save Version → Save & Run All. It checks the data sets, builds
+   the image caches, measures the GPU memory (PanDerm; the FixMatch step of the label-budget backbones) and the speeds,
+   and prints the GPU-hours per stage and the sessions (`results/stage_plan.json`): fill the table below from it.
+5. Every later session: add the output of the previous version of this notebook as an input (Add input → Notebook
+   output; check that it shows the latest version) and run
+
+   ```
+   !python kaggle_run.py --stage select diffusion full budget seeds sensitivity analyze --prev /kaggle/input/<this-notebook>
+   ```
+   then Save Version → Save & Run All, wait for it to finish, and repeat. The launcher continues at the first stage that
+   is not complete and ends by itself within 11 h. `--stage` may name fewer stages (the session list of stage `test`
+   says which stages a session works on: `select` first, then `diffusion`, `full`, `budget`, `seeds`, `sensitivity` and
+   `analyze` in the last one); order and rules do not change. `--prev <user>/<notebook-slug>` downloads the latest
+   output instead of reading an attached one. If the memory check said that full fine-tuning of PanDerm does not fit,
+   nothing has to be passed: every command takes `panderm_trainable_blocks=4` from `results/gpu_memory.json`
+   (`--panderm-blocks <n>` overrides it).
+6. The last session ends with `analyze`: `analyze.py`, `supplement.py`, then `scripts/package_results.py`, which writes
+   `/kaggle/working/results_release/`. Download it into the repository, commit it and tag `v2-results`.
+
+Which stage in which session (from the estimate below, not from a measurement; the list that stage `test` prints
+replaces it):
+
+| Stage | Sessions (estimate) | Sessions (measured on: `<GPU>`) |
+|---|---|---|
+| `test` | 0 | 0 |
+| `select` | 1 to 2 | `<sessions>` |
+| `diffusion` | 2 to 6 | `<sessions>` |
+| `full` | 6 to 14 | `<sessions>` |
+| `budget` | 14 to 31 | `<sessions>` |
+| `seeds` | 31 to 34 | `<sessions>` |
+| `sensitivity` | 34 to 37 | `<sessions>` |
+| `analyze` | 37 | `<sessions>` |
+
+**What `results_release/` holds** (`scripts/package_results.py`; `MANIFEST.json` lists every file): `main/splits/`, every
+table of `main/analysis/` (`comparisons_internal.csv`, `comparisons_external.csv`, ..., `values.json`), the figures
+`fig_*.png`, the run record of every run (`main/`, `seed_noise/`, `sens/`), every configuration record, the selection
+file with its candidates, `stage_plan.json` and the measurements of stage `test`. Never: model weights (`*.pt`, `*.pth`,
+`*.safetensors`, `*.ckpt`), images, image arrays and predictions (`*.npy`, `*.npz`), logs, stale runs. The folder is
+checked after the copy, and the script stops if it finds one of these.
+
+**Compute.** Stage `test` measures the speeds and writes this table to `results/stage_plan.json`; copy its numbers here.
+
+| Stage | Runs | GPU-hours, every training at its epoch cap | GPU-hours, typical | Measured on | Estimate without a GPU (T4, epoch cap) |
+|---|---|---|---|---|---|
+| Selection | 28 | `<hours>` | `<hours>` | measured on: `<GPU>` | 29 |
+| Diffusion (LoRA + sampling, 5 folds) | 5 | `<hours>` | `<hours>` | measured on: `<GPU>` | 62 |
+| Full-label | 180 | `<hours>` | `<hours>` | measured on: `<GPU>` | 169 |
+| Label-budget | 315 | `<hours>` | `<hours>` | measured on: `<GPU>` | 299 |
+| Seed noise | 60 | `<hours>` | `<hours>` | measured on: `<GPU>` | 63 |
+| Sensitivity | 30 | `<hours>` | `<hours>` | measured on: `<GPU>` | 50 |
+| **Total** | **618** | `<hours>` | `<hours>` | measured on: `<GPU>` | **673** |
+| Kaggle sessions (2 x T4, 11 h) | | `<sessions>` | `<sessions>` | measured on: `<GPU>` | 37 (31 typical) |
+
+The last column is **an estimate, not a measurement**: no GPU was at hand when this was written. It is the work of every
+run counted from `config.py` (`compute.py`: images through the backbone per epoch, validation after every epoch,
+test and external predictions, FixMatch batches of 80 images, the query rounds, LoRA steps and sampled images) divided
+by assumed speeds of one T4 (`compute.ASSUMED_SPEEDS`: training 300 / 120 / 50 / 50 images per second for
+EfficientNet-B0 / ConvNeXt-Tiny / DINOv2 / PanDerm, LoRA 0.32 steps per second, sampling 0.21 images per second). The
+real speeds can differ from these by a factor of two. "Typical" assumes that a training with early stopping runs 70 %
+of its epoch cap, which is also an assumption. Not counted: the quality checks of the synthetic images, the start-up
+of each process, the analysis. At the estimated size the protocol needs about 37 Kaggle sessions of 11 h; Kaggle
+limits GPU time per week (30 h when this was written; see your account), so this is a matter of months there and the
+single rented GPU is the practical route for most of it.
 
 ## 3. Protocol
 
@@ -156,11 +277,18 @@ once; it also does not pass a Derm7pt folder. The other stages are unchanged.
   stops with an error if any encoder tensor is missing from the file, so a wrong file cannot become a silently random
   backbone. On the first real run, read the line `PanDerm: <n> tensors loaded ...` that it prints.
 - **Memory (16 GB T4).** The default is full fine-tuning at batch 16 with mixed precision and gradient checkpointing. This
-  has not been measured on a T4 yet. Run `python scripts/check_gpu_memory.py` on the training GPU before anything else: if
-  the peak is above 15 GB (or out of memory), train only the last 4 transformer blocks, the final norm and the head by
-  adding `--set panderm_trainable_blocks=4` to every command (`--panderm-blocks 4` for `kaggle_run.py`). The choice
-  follows the memory check only (ANALYSIS_PLAN.md section 2), is written to every `config_*.json`, and must be stated in
-  the manuscript if it is used.
+  has not been measured on a T4 yet. Run `python scripts/check_gpu_memory.py` on the training GPU before anything else
+  (stage `test` of 2.1 does): if the peak is above 15 GB (or out of memory), train only the last 4 transformer blocks,
+  the final norm and the head by adding `--set panderm_trainable_blocks=4` to every command (the launchers of 2.1 read
+  the outcome from `results/gpu_memory.json` and add it themselves). The choice follows the memory check only
+  (ANALYSIS_PLAN.md section 2), is written to every `config_*.json`, and must be stated in the manuscript if it is used.
+  In that case the script also reports the largest number of trainable blocks that fits (11, 10, ... are tried in turn);
+  the plan's choice stays 4, and using another number would be a deviation to record. The script measures the FixMatch
+  step as well (80 images: 16 labelled + 2 x 32 unlabelled) for the label-budget backbones and warns if it does not
+  fit; nothing is decided from that.
+- **Where the weights may be.** The launchers read the checkpoint from `--panderm-ckpt` / `PANDERM_CKPT`, never download
+  or copy it, refuse a path inside the results, delete fine-tuned PanDerm weights at the end of every stage and never
+  package a weight file (2.1). On Kaggle the checkpoint lives in a private dataset of your own.
 
 ### 3.2 Stable Diffusion + LoRA (`diffusion_sd`)
 
@@ -190,7 +318,7 @@ once; it also does not pass a Derm7pt folder. The other stages are unchanged.
   run. From commonly reported speeds of Stable Diffusion 1.5 on a 16 GB T4 we expect roughly 3 to 4 h for the 4,000 LoRA
   steps and 8 to 10 h for the about 6,750 images of a fold (25 steps with guidance), i.e. about 11 to 14 T4-hours per
   fold and 55 to 70 for the 5 folds (half of that in elapsed time on two T4s), plus the quality checks. The sensitivity
-  run with top-up 2500 needs about 6,000 more images per fold. `python kaggle_run.py --stage test` measures both speeds
+  run with top-up 2500 needs about 6,000 more images per fold. Stage `test` of 2.1 measures both speeds
   and the peak memory and prints the hours per fold; use those numbers, not this estimate.
 
 ### 3.3 Label budgets
@@ -198,7 +326,7 @@ once; it also does not pass a Derm7pt folder. The other stages are unchanged.
 - **What is run.** Every label-budget condition is run at each budget of `label_budget` in `config.py` (0.10, 0.25,
   0.50), on the backbones of `budget_models` in `config.py`. `--label-budget` and `--budget-models` choose a part of
   them for one process. The runner and the analysis take both lists from `config.py` and name no backbone or budget
-  themselves (`kaggle_run.py`, which is not updated yet, still carries its own lists).
+  themselves, and neither do the launchers of 2.1 (`pipeline.py` builds its stages from `config.py`).
 - **Labelled subsets.** For each fold and budget, `data.py` draws whole lesions class by class from the training fold
   until the class has the budget's share of its images (at least one lesion per class). The lesions of a class are
   taken in one fixed order, so the 10 % subset is part of the 25 % subset, which is part of the 50 % subset. The rest of
@@ -226,6 +354,7 @@ once; it also does not pass a Derm7pt folder. The other stages are unchanged.
 python -m pytest tests            # unit tests, CPU, no downloads (a few minutes)
 bash tests/smoke.sh               # whole pipeline on synthetic images, CPU, about an hour (numbers meaningless)
 bash tests/smoke_sd.sh            # diffusion_sd with a tiny random pipeline, CPU, a few minutes (images are noise)
+bash tests/smoke_pipeline.sh      # the launcher of 2.1 with two processes on synthetic images, CPU, about 15 minutes
 ```
 
 Unit tests: every loss against a hand-computed example; class priors and weights from the training fold only; the leakage
@@ -245,7 +374,12 @@ the budget in the run names and its reading by the analysis, each comparison aga
 The smoke test runs the label-budget conditions at the three budgets and ends with
 `tests/check_smoke_outputs.py`, which checks the families, sites, floors and tables of the analysis files; because
 `diffusion_sd` is not trained in this smoke test, `tests/standin_diffusion_sd.py` copies the results of `diffusion` under
-that name before the analysis.
+that name before the analysis. For the launcher (`tests/test_pipeline.py`, `tests/test_package_results.py`): the slices of two GPU
+processes hold every run of every stage exactly once and split no cell, also as the real runner reads the command
+lines; a finished run is skipped, a run of another code fingerprint or without its result file is run again, and no
+configuration record is touched; no training stage starts before the selection is complete; the PanDerm checkpoint is a
+local path outside the outputs and fine-tuned PanDerm weights are removed; a missing data set is named; the session
+plan fits 11 h and plans every run once; `results_release/` never holds a weight file or an image.
 
 ## 5. Files
 
@@ -257,7 +391,9 @@ that name before the analysis.
 `run_experiments.py` runner · `scripts/select_lr.py` hyper-parameter selection · `scripts/check_gpu_memory.py` GPU memory
 check · `run_seed_noise.sh` extra seeds · `run_sensitivity.sh` sensitivity · `stats.py` paired comparisons, bootstrap, Holm,
 decision rule, prior shift · `analyze.py` tables/figures from the saved predictions ·
-`supplement.py` supplementary file from the analysis files · `fill_documents.py` fills the Word files · `kaggle_run.py` Kaggle launcher.
+`supplement.py` supplementary file from the analysis files · `fill_documents.py` fills the Word files · `pipeline.py` the stages, slices, resume rules and session plan ·
+`compute.py` work per run, speed measurements · `datasets.json` data-set names and layouts · `kaggle_run.py` Kaggle
+launcher · `run_all.sh` one-GPU launcher · `scripts/package_results.py` writes `results_release/`.
 
 ## 6. Licence
 
