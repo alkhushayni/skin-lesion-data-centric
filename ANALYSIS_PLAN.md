@@ -205,61 +205,6 @@ Added, descriptive only (no test, no decision depends on it): per fold and class
 nearest-neighbour SSIM and LPIPS of every generated image to those training images, and the share of
 generated images with nearest-neighbour SSIM above 0.9 (memorisation check).
 
-### Deviation 2 (2026-12-01): three label budgets and the conditions of the label-budget arm
-
-What changes. Section 4.2 had one budget (50 % of the images of the training fold) and ten conditions.
-The label-budget arm is now run at three budgets, 10 %, 25 % and 50 % of the images of the training
-fold, on the same three backbones (`efficientnet_b0`, `dinov2_vitb14`, `panderm`), with seven conditions
-at each budget:
-
-| Name | Definition | Equal-budget reference |
-|---|---|---|
-| `sup` | supervised on the labelled subset of the budget | reference |
-| `selftrain` | self-training as in section 4.2, starting from `sup` of the same budget | `sup` |
-| `fixmatch_da` | FixMatch as in section 4.2 (threshold 0.95, mu = 2, lambda = 1, at most 50 epochs) with distribution alignment as in ReMixMatch (Berthelot et al. 2020): before the threshold is applied, the class probabilities of the weakly augmented unlabelled images are multiplied by the class frequencies of the labelled subset, divided by the mean of the model's predictions on the unlabelled images over the last 128 batches, and normalised | `sup` |
-| `random` | random queries | reference |
-| `al_entropy`, `al_bald`, `al_coreset` | active learning as in section 4.2 (entropy; BALD with 10 Monte-Carlo dropout passes; core-set k-centre; 10 epochs per round) | `random` |
-
-- Labelled subsets: whole lesions are drawn class by class from the training fold only, as in section
-  4.2. The draw order is the same for every budget, so the subset of a smaller budget is part of the
-  subset of a larger one. The other training images are treated as unlabelled; the validation set stays
-  fully labelled.
-- Active learning starts from half the budget, and not from less than 5 % of the training fold (5 %,
-  12.5 % and 25 % for the three budgets), drawn in the same way, and reaches the budget in 6 query
-  rounds of equal size. `random` and the three criteria start from the same subset and end with the same
-  number of labelled images. A query is a single image, as before.
-- The run of a condition at a budget is named `<condition>_b<percent>` (`al_bald_b10`, `sup_b50`).
-  `sup_b50` is the `sup50` of section 4.2.
-- `st_cwl`, `fixmatch` (without distribution alignment), `al_lc` and `al_cwl` leave the protocol. They
-  stay in the code and can be run; if they are run they are described in the tables and never tested.
-
-Families. Every comparison is made at one budget, against the reference of the same budget; nothing is
-compared across budgets. F2 is one family over the three budgets, and so is each external label-budget
-family of A1.7, which stays one family per external set (EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt):
-
-| Family | Comparisons | Budgets | Backbones | Size |
-|---|---|---|---|---|
-| F2 label-budget, internal | `selftrain`, `fixmatch_da` vs `sup`; `al_entropy`, `al_bald`, `al_coreset` vs `random` (each at the same budget) | 3 | 3 | 45 |
-| EB1 external label-budget, ISIC 2019 | the 15 comparisons of F2 (5 at each budget), Delta macro-F1 on the ISIC 2019 non-HAM images | 3 | 3 | 45 |
-| EB2 external label-budget, PH2 | the 15 comparisons of F2 (5 at each budget), Delta melanoma AUC (melanoma vs nevus) on PH2 | 3 | 3 | 45 |
-| EB3 external label-budget, Derm7pt | the 15 comparisons of F2 (5 at each budget), Delta macro-F1 on the mapped Derm7pt images | 3 | 3 | 45 |
-
-This replaces the row F2 of section 6 (9 comparisons, 27) and the sizes of A1.7 (27): the sensitivity
-families of A1.7 (EB1-em, EB1-BCN, EB1-MSK, EB1-BCN-em, EB1-MSK-em, EB3-em) hold the same 15
-comparisons on the 3 backbones (45 each). Holm is applied within each family at this fixed size.
-
-Unchanged. The statistic, the bootstrap, the decision rule of section 7 and the seed-noise floors (the
-`baseline` with full labels over the 3 extra seeds; no label-budget condition is trained with extra
-seeds); section 1 (every labelled and unlabelled subset lies inside the training fold); the families
-F1, E1, E2 and E3 and their sensitivity families. The self-training threshold of the sensitivity
-analysis (section 8) is varied at the 50 % budget.
-
-Why. One budget cannot show whether the effect of a label-budget method depends on how many labels
-there are; three budgets give that curve. On a class-imbalanced unlabelled set the confident
-pseudo-labels of plain FixMatch follow the majority class, which distribution alignment is meant to
-correct. This deviation was written in the same pull request as the code of the three budgets, before
-that code was run on the real data.
-
 ---
 
 ## Amendment 1 (2026-12-01, before any real experiment was run)
@@ -419,3 +364,94 @@ Diffusion 1.5 with a LoRA trained on the training fold) in the place of `diffusi
 The same holds for E3 and the families of A1.5: `diffusion_sd` is compared with `baseline` exactly as
 the other 7 full-label conditions are, and every family keeps 8 conditions and 32 comparisons.
 `diffusion`, like every condition outside the protocol, is described in the tables and never tested.
+
+---
+
+## Amendment 2 (2026-12-01, before any real experiment was run)
+
+Added after Amendment 1 and before any protocol-v2 experiment was run: no result of a real run existed
+when this was written (only unit tests and the CPU smoke test on synthetic images). The text above this
+line is unchanged and the tag `analysis-plan-v2` still points to the text of sections 1 to 9. This
+amendment changes the label-budget arm only: the budgets and conditions of section 4.2, the row F2 of
+section 6 and the sizes of the label-budget families of A1.7. Families F1, E1, E2 and E3, the
+sensitivity families of A1.5, the statistics, the seed-noise floors and the decision rule of section 7
+are not changed by it.
+
+### A2.1 Three label budgets, seven conditions at each
+
+Section 4.2 had one budget (50 % of the images of the training fold) and ten conditions. The
+label-budget arm is run at three budgets, 10 %, 25 % and 50 % of the images of the training fold, on
+the same three backbones (`efficientnet_b0`, `dinov2_vitb14`, `panderm`), with seven conditions at each
+budget:
+
+| Name | Definition | Equal-budget reference |
+|---|---|---|
+| `sup` | supervised on the labelled subset of the budget | reference |
+| `selftrain` | self-training as in section 4.2, starting from `sup` of the same budget | `sup` |
+| `fixmatch_da` | FixMatch as in section 4.2 (threshold 0.95, mu = 2, lambda = 1, at most 50 epochs) with distribution alignment as in ReMixMatch (Berthelot et al. 2020), see A2.2 | `sup` |
+| `random` | random queries | reference |
+| `al_entropy`, `al_bald`, `al_coreset` | active learning as in section 4.2 (entropy; BALD with 10 Monte-Carlo dropout passes; core-set k-centre; 10 epochs per round) | `random` |
+
+- Labelled subsets: whole lesions are drawn class by class from the training fold only, as in section
+  4.2. The draw order is the same for every budget, so the subset of a smaller budget is part of the
+  subset of a larger one. The other training images are treated as unlabelled; the validation set stays
+  fully labelled.
+- Active learning starts from half the budget, and not from less than 5 % of the training fold (5 %,
+  12.5 % and 25 % for the three budgets), drawn in the same way, and reaches the budget in 6 query
+  rounds of equal size. `random` and the three criteria start from the same subset and end with the same
+  number of labelled images. A query is a single image, as in section 4.2.
+- The run of a condition at a budget is named `<condition>_b<percent>` (`al_bald_b10`, `sup_b50`).
+  `sup_b50` is the `sup50` of section 4.2.
+- `st_cwl`, `fixmatch` (without distribution alignment), `al_lc` and `al_cwl` are no longer conditions of
+  the protocol. They stay in the code and can be run; if they are run they are described in the tables
+  and never tested.
+
+### A2.2 Distribution alignment of `fixmatch_da`
+
+As in ReMixMatch (Berthelot et al., ICLR 2020, section 3.1.2) and its published code: for every
+weakly augmented unlabelled image the class probabilities q are replaced by Normalize(q x p(y) / p~(y))
+before the confidence threshold of FixMatch is applied and the pseudo-label is taken.
+
+- p~(y), the model's marginal on unlabelled data, is the mean of the model's predictions (the
+  probabilities as predicted, before alignment) on the weakly augmented unlabelled images over the last
+  128 batches. The 128 entries start uniform, and a batch is aligned with the mean of the batches before
+  it; its own predictions enter the mean afterwards.
+- p(y), the target, is the class frequencies of the labelled subset of the training fold at that budget.
+  It is not uniform, and it uses no label of an unlabelled, validation or test image (section 1).
+- Both terms of the ratio get 1e-6 added, as in the published code.
+
+Two points differ from ReMixMatch because the method is FixMatch: the aligned probabilities are not
+sharpened (FixMatch takes the arg-max class above the threshold), and p(y) is computed once from the
+labelled subset instead of being estimated from the labelled batches seen so far (the estimate of the
+published code converges to the same frequencies).
+
+### A2.3 Families
+
+Every comparison is made at one budget, against the reference of the same budget; nothing is compared
+across budgets. F2 is one family over the three budgets, and so is each external label-budget family of
+A1.7, which stays one family per external set (EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt):
+
+| Family | Comparisons | Budgets | Backbones | Size |
+|---|---|---|---|---|
+| F2 label-budget, internal | `selftrain`, `fixmatch_da` vs `sup`; `al_entropy`, `al_bald`, `al_coreset` vs `random` (each at the same budget) | 3 | 3 | 45 |
+| EB1 external label-budget, ISIC 2019 | the 15 comparisons of F2 (5 at each budget), Delta macro-F1 on the ISIC 2019 non-HAM images | 3 | 3 | 45 |
+| EB2 external label-budget, PH2 | the 15 comparisons of F2 (5 at each budget), Delta melanoma AUC (melanoma vs nevus) on PH2 | 3 | 3 | 45 |
+| EB3 external label-budget, Derm7pt | the 15 comparisons of F2 (5 at each budget), Delta macro-F1 on the mapped Derm7pt images | 3 | 3 | 45 |
+
+This replaces the row F2 of section 6 (9 comparisons, 27) and the sizes of A1.7 (27): the sensitivity
+families of A1.7 (EB1-em, EB1-BCN, EB1-MSK, EB1-BCN-em, EB1-MSK-em, EB3-em) hold the same 15
+comparisons on the 3 backbones (45 each). Holm is applied within each family at this fixed size (A1.6).
+
+### A2.4 What stays as it was
+
+The statistic of each family, the bootstrap, the decision rule of section 7 and the seed-noise floors
+(the `baseline` with full labels over the 3 extra seeds; no label-budget condition is trained with extra
+seeds); section 1 (every labelled and unlabelled subset lies inside the training fold); the standing of
+EB1, EB2 and EB3 as a check of transfer of F2 and of their sensitivity families (A1.7). The
+self-training threshold of the sensitivity analysis (section 8) is varied at the 50 % budget.
+
+### A2.5 Reason
+
+One budget cannot show whether the effect of a label-budget method depends on how many labels there
+are; three budgets give that curve. On a class-imbalanced unlabelled set the confident pseudo-labels of
+plain FixMatch follow the majority class, which distribution alignment is meant to correct.
