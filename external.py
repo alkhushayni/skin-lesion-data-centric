@@ -17,8 +17,8 @@ Derm7pt (Kawahara et al. 2019; ANALYSIS_PLAN.md Amendment 1): the dermoscopic im
 diagnosis maps to one HAM10000 class without ambiguity (DERM7PT_MAP); the other cases are dropped.
     <derm7pt_dir>/**/meta/meta.csv                          (columns diagnosis, derm[, case_num])
     <derm7pt_dir>/**/images/<folder>/<file>.jpg             (the paths of the `derm` column)
-  The folder is cfg.derm7pt_dir if the configuration has that field, else the environment variable
-  DERM7PT_DIR (config.py and run_experiments.py do not name Derm7pt yet).
+  The folder is cfg.derm7pt_dir (run_experiments.py --derm7pt-dir), else the environment variable
+  DERM7PT_DIR.
 
 load_external() also writes <out-dir>/external_<name>_meta.csv with every column of the set (lesion_id,
 site, source diagnosis): the analysis reads the site and the bootstrap unit from that file.
@@ -254,7 +254,8 @@ def load_derm7pt(root, verbose=True):
 
 
 def derm7pt_dir(cfg):
-    return getattr(cfg, "derm7pt_dir", "") or os.environ.get("DERM7PT_DIR", "")
+    """The Derm7pt folder: the configuration (--derm7pt-dir), else the environment variable DERM7PT_DIR."""
+    return cfg.derm7pt_dir or os.environ.get("DERM7PT_DIR", "")
 
 
 def load_external(cfg, ham_ids):
@@ -273,7 +274,8 @@ def load_external(cfg, ham_ids):
         out["derm7pt"] = (m, build_cache(m, os.path.join(cfg.cache_dir, "derm7pt"), cfg.image_size))
         print(f"external Derm7pt: {len(m)} images; {m.dx.value_counts().to_dict()}")
     else:
-        print("external Derm7pt: not configured (set DERM7PT_DIR to the folder that holds release_v0)")
+        print("external Derm7pt: not configured (pass --derm7pt-dir, or set DERM7PT_DIR, to the folder that holds "
+              "release_v0)")
     if os.path.isdir(cfg.out_dir):                           # the full record of each set, for the analysis
         for name, (m, _) in out.items():
             m.drop(columns=["path", "label"]).to_csv(os.path.join(cfg.out_dir, f"external_{name}_meta.csv"), index=False)

@@ -1,5 +1,6 @@
 """FixMatch (Sohn et al., 2020): confidence-thresholded pseudo-labels from weakly augmented views,
-consistency on strongly augmented views of the same unlabelled images."""
+consistency on strongly augmented views of the same unlabelled images. With a target prior
+(condition `fixmatch_da`): distribution alignment as in ReMixMatch (Berthelot et al., 2020)."""
 import copy
 import time
 
@@ -38,7 +39,34 @@ class UnlabelledPair(Dataset):
         return self.weak(x), self.strong(x)
 
 
-def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag=""):
+def align_distribution(probs, model_prior, target_prior):
+    """Distribution alignment of ReMixMatch (Berthelot et al., 2020): q_c proportional to
+    p_c x target_c / model_c, where model_c is the running mean of the model's predictions on unlabelled
+    images and target_c the class frequency of the labelled images."""
+    q = probs * (target_prior + 1e-6) / (model_prior + 1e-6)
+    return q / q.sum(1, keepdim=True)
+
+
+class PredictionAverage:
+    """Mean of the model's class probabilities on the unlabelled images over the last `window` batches
+    (ReMixMatch uses 128). It starts uniform, as in the reference implementation."""
+
+    def __init__(self, n_classes, window, device):
+        self.buffer = torch.full((window, n_classes), 1.0 / n_classes, device=device)
+        self.i = 0
+
+    def value(self):
+        return self.buffer.mean(0)
+
+    def update(self, probs):
+        self.buffer[self.i % len(self.buffer)] = probs.mean(0)
+        self.i += 1
+
+
+def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag="", target_prior=None):
+    """target_prior: None = plain FixMatch (`fixmatch`); the class prior of the labelled images = FixMatch
+    with distribution alignment (`fixmatch_da`): the probabilities of the weak views are aligned to it
+    before the confidence threshold is applied."""
     dev = cfg.device
     model.to(dev)
     opt = make_optimizer(model, cfg.lr, cfg)          # same optimiser and schedule shape as train_model
@@ -52,6 +80,10 @@ def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag=
     val_y = val_ds.all_labels()
     hist = dict(epoch=[], loss_l=[], loss_u=[], mask_rate=[], val_macro_f1=[])
     best, best_state, bad, t0 = -1.0, None, 0, time.time()
+    da = target_prior is not None
+    if da:
+        target = torch.as_tensor(np.asarray(target_prior), dtype=torch.float32, device=dev)
+        average = PredictionAverage(len(target), cfg.fixmatch_da_window, dev)
     for ep in range(1, cfg.fixmatch_epochs + 1):
         model.train()
         sl = su = sm = 0.0
@@ -68,6 +100,10 @@ def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag=
             lx, lw, ls = logits.float().split([len(x), len(uw), len(us)])
             loss_l = F.cross_entropy(lx, y)
             probs = torch.softmax(lw.detach(), 1)
+            if da:                                    # align with the average of the earlier batches, then add this one
+                raw = probs
+                probs = align_distribution(raw, average.value(), target)
+                average.update(raw)
             conf, pl = probs.max(1)
             mask = (conf >= cfg.fixmatch_threshold).float()
             loss_u = (F.cross_entropy(ls, pl, reduction="none") * mask).mean()

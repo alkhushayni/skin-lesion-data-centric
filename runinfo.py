@@ -17,9 +17,9 @@ from config import SELECTED_HPARAMS
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 # settings that may differ between the processes of one run without changing the protocol
-PER_PROCESS = {"models", "budget_models", "strategies", "folds", "device", "num_workers", "data_dir", "isic2019_dir",
-               "ph2_dir", "cache_dir", "out_dir", "lr_selection", "panderm_checkpoint", "lr", "focal_gamma",
-               "ldam_max_margin"}
+PER_PROCESS = {"models", "budget_models", "strategies", "label_budget", "folds", "device", "num_workers", "data_dir",
+               "isic2019_dir", "ph2_dir", "derm7pt_dir", "cache_dir", "out_dir", "lr_selection", "panderm_checkpoint",
+               "lr", "focal_gamma", "ldam_max_margin"}
 
 
 def git_commit(repo_dir=REPO_DIR):
@@ -53,10 +53,11 @@ def write_process_config(out_dir, cfg, extra=None):
     host = re.sub(r"[^A-Za-z0-9.-]+", "-", socket.gethostname()) or "host"
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     rec = dict(git_commit=commit, git_dirty=dirty, code_sha256=code_digest(), models=list(cfg.models),
-               budget_models=list(cfg.budget_models), strategies=list(cfg.strategies), folds=list(cfg.folds),
+               budget_models=list(cfg.budget_models), strategies=list(cfg.strategies),
+               label_budget=list(cfg.label_budget), folds=list(cfg.folds),
                hostname=socket.gethostname(), pid=os.getpid(), started_utc=stamp, argv=list(sys.argv),
-               # the Derm7pt folder is not a Config field yet (external.py reads DERM7PT_DIR): record it here
-               derm7pt_dir=getattr(cfg, "derm7pt_dir", "") or os.environ.get("DERM7PT_DIR", ""),
+               # the Derm7pt folder that is used: cfg.derm7pt_dir, else DERM7PT_DIR (as external.derm7pt_dir)
+               derm7pt_dir=cfg.derm7pt_dir or os.environ.get("DERM7PT_DIR", ""),
                config=cfg.to_dict())
     rec.update(extra or {})
     path = os.path.join(out_dir, f"config_{host}_{os.getpid()}_{stamp}.json")
@@ -84,7 +85,9 @@ def process_config_table(recs):
                     code_sha256=r.get("code_sha256"), hostname=r.get("hostname"), pid=r.get("pid"),
                     started_utc=r.get("started_utc"), argv=" ".join(map(str, r.get("argv", []))),
                     models=", ".join(r.get("models", [])), budget_models=", ".join(r.get("budget_models", [])),
-                    strategies=", ".join(r.get("strategies", [])), folds=", ".join(map(str, r.get("folds", []))))
+                    strategies=", ".join(r.get("strategies", [])),
+                    label_budget=", ".join(f"{b:g}" for b in r.get("label_budget", [])),
+                    folds=", ".join(map(str, r.get("folds", []))))
         known = set(head) | {"git_dirty", "config", "_file"}
         head.update({k: json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else v
                      for k, v in r.items() if k not in known})          # pretrained, hparams, torch, gpu, ...

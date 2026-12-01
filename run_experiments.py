@@ -2,12 +2,15 @@
 
     python scripts/select_lr.py --data-dir data/HAM10000                      # once: results/lr_selection.json
     python run_experiments.py --data-dir data/HAM10000 --isic2019-dir data/ISIC2019 --ph2-dir data/PH2 \
-        --out-dir results/main
+        --derm7pt-dir data/Derm7pt --out-dir results/main
 
-Full-label conditions run for every model in --models; label-budget conditions only for --budget-models.
-Per run: <out-dir>/fold<k>/<model>/<condition>.npz (test, validation and external probabilities) and .json
-(metrics, history, timing, details). Per process: <out-dir>/config_<hostname>_<pid>_<timestamp>.json with the
-git commit, models, budget models, strategies, folds and every setting used.
+Full-label conditions run for every model in --models; label-budget conditions only for --budget-models, once
+per budget of --label-budget (default: the budgets of config.py).
+Per run: <out-dir>/fold<k>/<model>/<run>.npz (test, validation and external probabilities) and .json (metrics,
+history, timing, details). <run> is the condition for a full-label run (baseline.npz) and
+<condition>_b<percent> for a label-budget run (al_bald_b10.npz = al_bald at the 10 % budget).
+Per process: <out-dir>/config_<hostname>_<pid>_<timestamp>.json with the git commit, models, budget models,
+strategies, label budgets, folds and every setting used.
 """
 import argparse
 import json
@@ -18,7 +21,8 @@ import time
 import numpy as np
 import torch
 
-from config import Config, MODELS, STRATEGIES, FULL_STRATEGIES, AL_STRATEGIES, REQUIRES, SELECTED_HPARAMS
+from config import (Config, MODELS, STRATEGIES, FULL_STRATEGIES, AL_STRATEGIES, REQUIRES, SELECTED_HPARAMS,
+                    budget_tag, run_name)
 from data import load_metadata, build_cache, make_folds, fold_splits, save_splits
 from diffusion_sd import GenerationIncomplete, diffusion_sd_augmentation_for_fold, sd_config_from
 from models import require_weights
@@ -46,7 +50,13 @@ def apply_common_args(cfg, a):
     for kv in a.set:
         k, v = kv.split("=", 1)
         old = getattr(cfg, k)
-        setattr(cfg, k, v.lower() in ("1", "true", "yes") if isinstance(old, bool) else type(old)(v))
+        if isinstance(old, bool):
+            new = v.lower() in ("1", "true", "yes")
+        elif isinstance(old, list):                       # a list is given with commas: label_budget=0.1,0.25
+            new = [type(old[0])(x) if old else x for x in v.split(",") if x]
+        else:
+            new = type(old)(v)
+        setattr(cfg, k, new)
         explicit.append(k)
     if cfg.device == "cpu":
         cfg.amp = False
@@ -59,8 +69,12 @@ def parse():
     add_common_args(ap, cfg)
     ap.add_argument("--isic2019-dir", default=cfg.isic2019_dir)
     ap.add_argument("--ph2-dir", default=cfg.ph2_dir)
+    ap.add_argument("--derm7pt-dir", default=cfg.derm7pt_dir,
+                    help="Derm7pt folder (release_v0); without it the environment variable DERM7PT_DIR is used")
     ap.add_argument("--out-dir", default=cfg.out_dir)
     ap.add_argument("--budget-models", nargs="+", default=cfg.budget_models, choices=MODELS)
+    ap.add_argument("--label-budget", nargs="+", type=float, default=cfg.label_budget, metavar="SHARE",
+                    help="label budgets as shares of the training fold; every label-budget condition runs at each")
     ap.add_argument("--strategies", nargs="+", default=cfg.strategies, choices=STRATEGIES)
     ap.add_argument("--folds", nargs="+", type=int, default=cfg.folds)
     ap.add_argument("--no-lr-selection", action="store_true",
@@ -72,8 +86,13 @@ def parse():
     ap.add_argument("--skip-cache-build", action="store_true", help="fail instead of building the image cache")
     a = ap.parse_args()
     cfg.isic2019_dir, cfg.ph2_dir, cfg.out_dir = a.isic2019_dir, a.ph2_dir, a.out_dir
+    # the folder that is used goes into the configuration record: the option, else the environment variable
+    cfg.derm7pt_dir = a.derm7pt_dir or os.environ.get("DERM7PT_DIR", "")
     cfg.budget_models, cfg.strategies, cfg.folds = a.budget_models, a.strategies, a.folds
+    cfg.label_budget = list(a.label_budget)
     a.explicit = apply_common_args(cfg, a)
+    for b in cfg.label_budget:
+        budget_tag(b)                                     # stops here on a budget that has no run name
     a.sd = sd_config_from(a.sd_set)
     return cfg, a
 
@@ -109,6 +128,17 @@ def run_order(strategies):
     return order
 
 
+def planned_runs(strategies, budgets):
+    """(run name, condition, budget) in run order: the full-label conditions first (budget None), then,
+    budget by budget, the label-budget conditions. A label-budget condition runs once per budget and its run
+    is named <condition>_b<percent>; within a budget a condition runs after the one it starts from."""
+    order = run_order(strategies)
+    runs = [(s, s, None) for s in order if s in FULL_STRATEGIES]
+    for b in budgets:
+        runs += [(run_name(s, b), s, b) for s in order if s not in FULL_STRATEGIES]
+    return runs
+
+
 def environment():
     return dict(torch=torch.__version__, cuda=torch.version.cuda,
                 gpu=torch.cuda.get_device_name(0) if torch.cuda.is_available() else None)
@@ -138,7 +168,7 @@ def main():
     folds = make_folds(meta, cfg.n_folds, cfg.seed)                 # splits never depend on train_seed
     meta.assign(fold=folds)[["image_id", "lesion_id", "dx", "fold"]].to_csv(os.path.join(cfg.out_dir, "folds.csv"),
                                                                            index=False)
-    order = run_order(cfg.strategies)
+    plan = planned_runs(cfg.strategies, cfg.label_budget)
     for k in cfg.folds:
         splits = fold_splits(meta, folds, k, cfg)
         save_splits(meta, splits, os.path.join(cfg.out_dir, "splits", f"fold{k}.json"))
@@ -147,18 +177,18 @@ def main():
         for m in cfg.models:
             work = os.path.join(cfg.out_dir, f"fold{k}", m)
             os.makedirs(work, exist_ok=True)
-            todo = [s for s in order if s in FULL_STRATEGIES or m in cfg.budget_models]
-            for st in todo:
-                out = os.path.join(work, st)
+            todo = [r for r in plan if r[2] is None or m in cfg.budget_models]
+            for run, st, budget in todo:                      # run = st, or <st>_b<percent> at a label budget
+                out = os.path.join(work, run)
                 if a.deadline_hours and (time.time() - T_START) / 3600 > a.deadline_hours:
-                    print(f"  deadline reached: not starting fold{k}/{m}/{st}", flush=True)
+                    print(f"  deadline reached: not starting fold{k}/{m}/{run}", flush=True)
                     continue
                 if os.path.exists(out + ".json"):
-                    print(f"  skip fold{k}/{m}/{st} (done)")
+                    print(f"  skip fold{k}/{m}/{run} (done)")
                     continue
                 seed_everything(cfg.run_seed + 10 * k)
                 ctx = S.FoldContext(images, meta, splits, cfg, k, m, not a.no_pretrained, work, external, hparams[m])
-                tag = f"[f{k} {m} {st}]"
+                tag = f"[f{k} {m} {run}]"
                 print(f"  run {tag}", flush=True)
                 t0 = time.time()
                 if st in S.SYNTH_STRATEGIES and st not in synth:
@@ -178,7 +208,7 @@ def main():
                         synth[st] = gen(images, meta, splits["train"], cfg, k, cfg.cache_dir,
                                         compute_quality=not a.no_quality)
                     json.dump(synth[st][2], open(os.path.join(cfg.out_dir, f"{st}_report_fold{k}.json"), "w"), indent=1)
-                res = S.run(ctx, st, tag, synth.get(st))
+                res = S.run(ctx, st, tag, synth.get(st), budget)
                 test_idx, val_idx = splits["test"], splits["val"]
                 arrays = dict(probs=res["probs"].astype(np.float32), y=meta.label.values[test_idx],
                               image_id=meta.image_id.values[test_idx], lesion_id=meta.lesion_id.values[test_idx],
@@ -187,18 +217,22 @@ def main():
                     arrays[f"ext_{name}"] = p.astype(np.float32)
                 np.savez_compressed(out + ".npz", **arrays)
                 info = {kk: v for kk, v in res.items() if kk not in ("probs", "val_probs", "external_probs")}
-                info.update(fold=k, model=m, strategy=st, wall_seconds=time.time() - t0, hparams=hparams[m],
+                info.update(fold=k, model=m, strategy=run, condition=st, label_budget=budget,
+                            wall_seconds=time.time() - t0, hparams=hparams[m],
                             train_seed=cfg.train_seed, config_file=os.path.basename(rec))
                 json.dump(jsonable(info), open(out + ".json", "w"), indent=1)
                 tm = res["test_metrics"]
                 print(f"  done {tag}  acc {tm['accuracy']:.4f}  macroF1 {tm['macro_f1']:.4f}  mcc {tm['mcc']:.4f}", flush=True)
             # temporary checkpoints are removed once everything that needs them has finished
-            needs = {"_sup50_state.pt": ["selftrain", "st_cwl"], "_al_init_state.pt": AL_STRATEGIES,
-                     "_baseline_state.pt": ["crt"]}
+            needs = {"_baseline_state.pt": ["crt"]}
+            for b in cfg.label_budget:
+                needs[f"_sup_{budget_tag(b)}_state.pt"] = [run_name(s, b) for s in ("selftrain", "st_cwl")]
+                needs[f"_al_init_{budget_tag(b)}_state.pt"] = [run_name(s, b) for s in AL_STRATEGIES]
+            names = {r[0] for r in todo}
             for f, users in needs.items():
                 p = os.path.join(work, f)
                 if os.path.exists(p) and all(os.path.exists(os.path.join(work, s + ".json"))
-                                             for s in users if s in todo):
+                                             for s in users if s in names):
                     os.remove(p)
     print("\nAll runs finished. Next: python analyze.py --results", cfg.out_dir)
 
