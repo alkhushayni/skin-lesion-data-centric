@@ -7,9 +7,10 @@ This is **protocol v2**. What is run, what is compared with what, and when a dif
 [ANALYSIS_PLAN.md](ANALYSIS_PLAN.md) (git tag `analysis-plan-v2`) before the code below was written. The defaults of
 `config.py` are the protocol; `kaggle_run.py` and the shell scripts pass no protocol value. Amendment 1 of the plan
 (2026-12-01, before any real experiment was run) adds Derm7pt, the label-budget comparisons on the external sets, the
-prior-shift analysis and the per-site analysis of the external sets; it changes nothing above it. Two deviations are
-recorded in section 10 of the plan: `diffusion_sd` replaces `diffusion` (Deviation 1), and the label-budget arm runs at
-three budgets with seven conditions (Deviation 2, see 3.3).
+prior-shift analysis and the per-site analysis of the external sets; it changes nothing above it. Amendment 2
+(2026-12-01, also before any real experiment was run) changes the label-budget arm: three budgets, seven conditions at
+each, FixMatch with distribution alignment (see 3.3). One deviation is recorded in section 10 of the plan:
+`diffusion_sd` replaces `diffusion`.
 
 ## 1. Setup
 
@@ -137,7 +138,7 @@ once; it also does not pass a Derm7pt folder. The other stages are unchanged.
 | Statistics (`stats.py`) | paired bootstrap (2000 resamples, clustered by lesion wherever a `lesion_id` exists, by image otherwise; the column `bootstrap_unit` says which) for Δ macro-F1: 95 % CI and two-sided p; exact McNemar as secondary; Holm within four fixed families: F1 full-label, each of the 8 conditions vs `baseline` (4 backbones, 32 comparisons); F2 label-budget, one family over the three budgets: at each budget `selftrain` and `fixmatch_da` vs `sup` and the three AL criteria vs `random`, always the reference of the same budget and never across budgets (5 comparisons x 3 budgets x 3 backbones, 45); E1 ISIC 2019 (the 8 comparisons of F1, Δ macro-F1, ensemble of the 5 fold models; 32); E2 PH2 (the same, Δ melanoma AUC; 32) |
 | Seed-noise floor and decision rule | per backbone, the baseline is retrained with 3 extra training seeds on all 5 folds (same splits); floor = 2 × SD of its pooled macro-F1 (E1, E2: of the statistic on that external set). A gain (or loss) counts only if the Holm-adjusted bootstrap p < 0.05 AND \|Δ\| exceeds the floor; without the seed runs nothing counts |
 | Sensitivity (descriptive) | EfficientNet-B0: self-training threshold 0.80 / 0.95 (at the 50 % budget); synthetic top-up 1000 / 2500 per class |
-| Not part of protocol v2 (code kept) | backbones `cnn`, `resnet50`, `inceptionv3`, `mobilenetv2`, `vit_b16`; conditions `dcgan`, `balanced_softmax` (the same loss as `logit_adjusted_loss` at τ = 1) and `diffusion` (class-conditional DDPM 128 px trained from scratch, 40,000 steps, DDIM 50 steps, classifier-free guidance 2; replaced by `diffusion_sd`, ANALYSIS_PLAN.md section 10); label-budget conditions `fixmatch` (FixMatch without distribution alignment), `st_cwl` (self-training + CWL), `al_lc` (least confidence) and `al_cwl` (least confidence + CWL): they can be run with `--strategies` at any budget, are described in the tables and never tested (Deviation 2) |
+| Not part of protocol v2 (code kept) | backbones `cnn`, `resnet50`, `inceptionv3`, `mobilenetv2`, `vit_b16`; conditions `dcgan`, `balanced_softmax` (the same loss as `logit_adjusted_loss` at τ = 1) and `diffusion` (class-conditional DDPM 128 px trained from scratch, 40,000 steps, DDIM 50 steps, classifier-free guidance 2; replaced by `diffusion_sd`, ANALYSIS_PLAN.md section 10); label-budget conditions `fixmatch` (FixMatch without distribution alignment), `st_cwl` (self-training + CWL), `al_lc` (least confidence) and `al_cwl` (least confidence + CWL): they can be run with `--strategies` at any budget, are described in the tables and never tested (Amendment 2) |
 
 ### 3.1 PanDerm
 
