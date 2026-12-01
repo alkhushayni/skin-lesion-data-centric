@@ -73,6 +73,27 @@ def read_process_configs(out_dir):
     return sorted(recs, key=lambda r: (r.get("started_utc", ""), r["_file"]))
 
 
+def process_config_table(recs):
+    """Every process record as rows (record, setting, value): one block per process, each with what the
+    process ran, its code version and every configuration setting. The source of Supplementary Table S6."""
+    rows = []
+    for r in recs:
+        head = dict(git_commit=str(r.get("git_commit")) + (" (modified)" if r.get("git_dirty") else ""),
+                    code_sha256=r.get("code_sha256"), hostname=r.get("hostname"), pid=r.get("pid"),
+                    started_utc=r.get("started_utc"), argv=" ".join(map(str, r.get("argv", []))),
+                    models=", ".join(r.get("models", [])), budget_models=", ".join(r.get("budget_models", [])),
+                    strategies=", ".join(r.get("strategies", [])), folds=", ".join(map(str, r.get("folds", []))))
+        known = set(head) | {"git_dirty", "config", "_file"}
+        head.update({k: json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else v
+                     for k, v in r.items() if k not in known})          # pretrained, hparams, torch, gpu, ...
+        for k, v in head.items():
+            rows.append(dict(record=r.get("_file", ""), setting=k, value="" if v is None else str(v)))
+        for k, v in r.get("config", {}).items():
+            rows.append(dict(record=r.get("_file", ""), setting=f"config.{k}",
+                             value=json.dumps(v) if isinstance(v, (dict, list)) else str(v)))
+    return rows
+
+
 def config_differences(recs):
     """Protocol settings (and code versions) that are not the same in every process record."""
     diff = {}

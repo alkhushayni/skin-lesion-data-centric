@@ -1,4 +1,6 @@
 """Evaluation metrics: overall, per-class, melanoma operating points and calibration."""
+import warnings
+
 import numpy as np
 from sklearn.metrics import (accuracy_score, balanced_accuracy_score, f1_score, matthews_corrcoef,
                              roc_auc_score, roc_curve, confusion_matrix)
@@ -33,13 +35,19 @@ def calibration(y_true, probs, bins=15):
     return dict(ece=ece, brier=float(((probs - onehot) ** 2).sum(1).mean()))
 
 
-def compute_metrics(y_true, probs):
+def compute_metrics(y_true, probs, present_only=False):
+    """present_only: macro-F1 and weighted F1 over the classes that have an image in y_true (an external
+    set without one of the 7 classes); the per-class F1 of an absent class is then nan."""
     y_true = np.asarray(y_true)
     y_pred = probs.argmax(1)
-    labels = list(range(len(CLASSES)))
+    all_labels = list(range(len(CLASSES)))
+    labels = sorted(set(y_true.tolist())) if present_only else all_labels
+    with warnings.catch_warnings():                        # a prediction of a class the set does not hold
+        warnings.filterwarnings("ignore", message="y_pred contains classes not in y_true")
+        bacc = balanced_accuracy_score(y_true, y_pred)
     out = dict(
         accuracy=accuracy_score(y_true, y_pred),
-        balanced_accuracy=balanced_accuracy_score(y_true, y_pred),
+        balanced_accuracy=bacc,
         macro_f1=f1_score(y_true, y_pred, average="macro", labels=labels, zero_division=0),
         weighted_f1=f1_score(y_true, y_pred, average="weighted", labels=labels, zero_division=0),
         mcc=matthews_corrcoef(y_true, y_pred),
@@ -51,8 +59,8 @@ def compute_metrics(y_true, probs):
             if len(present) > 2 else roc_auc_score(y_true == present[1], probs[:, present[1]])
     except ValueError:
         out["auc"] = float("nan")
-    for c, v in zip(CLASSES, f1_score(y_true, y_pred, average=None, labels=labels, zero_division=0)):
-        out[f"f1_{c}"] = v
+    for i, v in zip(all_labels, f1_score(y_true, y_pred, average=None, labels=all_labels, zero_division=0)):
+        out[f"f1_{CLASSES[i]}"] = v if i in labels else float("nan")
     out.update(melanoma_metrics(y_true, probs[:, MEL]))
     out.update(calibration(y_true, probs))
     return out
