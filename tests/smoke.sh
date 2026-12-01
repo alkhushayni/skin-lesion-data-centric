@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# CPU smoke test of the whole protocol-v2 pipeline on synthetic images (tests/make_synthetic_data.py).
+# It checks that every step runs and writes its files; the numbers are meaningless.
+#   bash tests/smoke.sh [work-dir]          PYTHON=<interpreter> to choose one (default: python)
+# Steps: synthetic data -> scripts/select_lr.py -> run_experiments.py (every condition the code knows, also
+# dcgan and balanced_softmax, which are outside protocol v2) -> baseline with the 3 extra training seeds ->
+# analyze.py with the seed-noise floor. The baseline CNN stands in for the backbones.
+set -e
+cd "$(dirname "$0")/.."
+PY=${PYTHON:-python}
+D=${1:-smoke_tmp}
+SET="max_epochs=2 patience=1 crt_epochs=1 al_epochs_per_round=1 st_epochs_per_round=1 st_iterations=2 gan_epochs=1 \
+gan_min_steps=2 synth_target_per_class=40 diff_train_steps=3 diff_resolution=32 diff_sample_steps=2 fixmatch_epochs=1 \
+bald_mc_samples=2 quality_samples=8"
+COMMON="--data-dir $D/data/SYNTH --cache-dir $D/cache --models cnn --num-workers 0 --no-pretrained \
+--lr-selection $D/results/lr_selection.json"
+EXT="--isic2019-dir $D/data/SYNTH_ISIC2019 --ph2-dir $D/data/SYNTH_PH2 --budget-models cnn --no-quality"
+ALL="baseline cwl focal oversample diffusion logit_adjusted_loss ldam_drw crt posthoc_la dcgan balanced_softmax \
+sup50 selftrain st_cwl fixmatch random al_lc al_entropy al_bald al_coreset al_cwl"
+
+$PY tests/make_synthetic_data.py "$D/data/SYNTH"
+$PY scripts/select_lr.py $COMMON --set $SET
+$PY run_experiments.py $COMMON $EXT --out-dir "$D/results/main" --strategies $ALL --set $SET
+for s in 1 2 3; do
+  $PY run_experiments.py $COMMON $EXT --out-dir "$D/results/seed_noise/seed$s" --strategies baseline --set $SET train_seed=$s
+done
+$PY analyze.py --results "$D/results/main" --cache-dir "$D/cache" --seed-noise "$D/results/seed_noise" \
+    --lr-selection "$D/results/lr_selection.json" --bootstrap 200
+echo "SMOKE TEST PASSED: $(ls "$D"/results/main/fold*/cnn/*.json | wc -l) runs, analysis in $D/results/main/analysis"

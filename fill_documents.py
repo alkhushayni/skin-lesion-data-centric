@@ -1,7 +1,7 @@
-"""Insert the computed numbers, sentences and figures into the manuscript and the response letter.
+"""Insert the computed numbers, sentences and figures into the manuscript and the cover letter.
 
     python fill_documents.py --values results/main/analysis/values.json \
-        --docs ../manuscript/information-4236555-revised.docx ../manuscript/response_to_reviewers.docx
+        --docs Manuscript.docx Cover_Letter.docx
 
 Placeholders look like  ⟦KEY⟧  (numbers / sentences) and  ⟦FIG:name⟧  (a paragraph that becomes a figure).
 Each document is written next to the original as *_FILLED.docx. Placeholders without a value are

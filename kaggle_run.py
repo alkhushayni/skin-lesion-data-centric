@@ -1,9 +1,19 @@
 """Kaggle launcher (GPU T4 x2): downloads the datasets, builds the image caches once, then runs one
-run_experiments.py process per GPU in parallel and finally runs analyze.py.
+process per GPU in parallel and finally runs analyze.py.
 
-    python kaggle_run.py --stage test     # ~15 min: data check + speed benchmark
-    python kaggle_run.py --stage A        # main run (fits one 12 h Kaggle session)
-    python kaggle_run.py --stage B        # second run (needs stage A's output attached as input)
+    python kaggle_run.py --stage test      # data check, speed benchmark, GPU-memory check (PanDerm on a T4)
+    python kaggle_run.py --stage select    # hyper-parameter selection on fold 0 (results/lr_selection.json)
+    python kaggle_run.py --stage full      # full-label conditions
+    python kaggle_run.py --stage budget    # label-budget conditions
+    python kaggle_run.py --stage seeds     # baseline with the 3 extra training seeds (seed-noise floor)
+
+Every stage is resumable: a later session passes --prev <user>/<notebook-slug> to restore the results of
+the earlier one, and finished runs are skipped. A stage that does not finish in one 12 h session is simply
+started again.
+
+This file sets NO protocol value. The settings are the defaults of config.py (protocol v2); the only
+--set passed here is the number of data-loader workers, plus --panderm-blocks if the memory check of
+--stage test said that full fine-tuning of PanDerm does not fit (README 3.1).
 
 Everything is written to /kaggle/working (kept by Kaggle as the notebook output).
 """
@@ -17,31 +27,29 @@ import sys
 import time
 
 W = "/kaggle/working"
-OUT = os.path.join(W, "results", "main")
+RES = os.path.join(W, "results")
+OUT = os.path.join(RES, "main")
+SEEDS = os.path.join(RES, "seed_noise")
+SELECTION = os.path.join(RES, "lr_selection.json")
 CACHE = os.path.join(W, "cache")
+WORKERS = "num_workers=2"                                  # machine setting, not a protocol setting
 
-COMMON_SET = ["batch_size=32", "max_epochs=30", "patience=5", "num_workers=2", "diff_resolution=64",
-              "diff_channels=64,128,128,256", "diff_train_steps=5000", "diff_batch_size=32", "diff_sample_steps=25",
-              "st_iterations=3", "st_epochs_per_round=8", "al_epochs_per_round=6", "fixmatch_epochs=25",
-              "bald_mc_samples=8", "quality_samples=150"]
-BUDGET = ["sup50", "selftrain", "st_cwl", "fixmatch", "random", "al_entropy", "al_bald", "al_coreset"]
-FULL = ["baseline", "cwl", "focal", "oversample"]
-
+FULL = ["baseline", "cwl", "focal", "oversample", "logit_adjusted_loss", "ldam_drw", "crt", "posthoc_la"]
+BUDGET = ["sup50", "selftrain", "st_cwl", "fixmatch", "random", "al_lc", "al_entropy", "al_bald", "al_coreset", "al_cwl"]
+# one entry per GPU: (models, strategies in run order)
 STAGES = {
-    # one entry per GPU: (models, budget models, strategies in run order, extra --set, out sub-dir)
-    # GPU1 (faster EfficientNet) reaches the diffusion condition first and trains the shared diffusion model;
-    # GPU0 runs diffusion last in each fold, by which time the samples exist.
-    "A": [(["resnet50"], ["resnet50"], FULL + BUDGET + ["diffusion"], [], None),
-          (["efficientnet_b0"], ["efficientnet_b0"], FULL + ["diffusion"] + BUDGET, [], None)],
-    "B": [(["vit_b16"], [], FULL + ["diffusion"], [], None),
-          (["cnn", "mobilenetv2"], [], FULL + ["diffusion"], [], None)],
+    # GPU1 reaches the diffusion condition first and trains the fold's shared diffusion model; GPU0 runs
+    # diffusion last in each fold and waits for the samples if they are not there yet (lock in diffusion.py).
+    "full": [(["efficientnet_b0", "dinov2_vitb14"], FULL + ["diffusion"]),
+             (["convnext_tiny", "panderm"], ["baseline", "diffusion"] + FULL[1:])],
+    "budget": [(["efficientnet_b0", "panderm"], BUDGET), (["dinov2_vitb14"], BUDGET)],
+    "seeds": [(["efficientnet_b0", "dinov2_vitb14"], ["baseline"]), (["convnext_tiny", "panderm"], ["baseline"])],
+    "select": [(["efficientnet_b0", "dinov2_vitb14"], None), (["convnext_tiny", "panderm"], None)],
 }
-SENS = [("st_threshold", ["0.80", "0.95"], ["sup50", "selftrain"]),
-        ("lr", ["3e-05", "0.0003"], ["baseline"]),
-        ("focal_gamma", ["1.0", "3.0"], ["focal"])]
+EXTRA_TRAIN_SEEDS = [1, 2, 3]
 
 
-def download():
+def download(panderm):
     import kagglehub
     roots = {}
     for key, slug in (("ham", "kmader/skin-cancer-mnist-ham10000"), ("isic", "andrewmvd/isic-2019"),
@@ -55,6 +63,11 @@ def download():
     isic_gt = glob.glob(os.path.join(roots["isic"], "**", "ISIC_2019_Training_GroundTruth.csv"), recursive=True)
     if isic_gt:
         roots["isic"] = os.path.dirname(isic_gt[0])
+    # PanDerm_Base is not on Kaggle: attach your own (private) dataset holding the checkpoint file
+    found = glob.glob(os.path.join(panderm, "**", "panderm_bb_data6_checkpoint-499.pth"), recursive=True) \
+        if os.path.isdir(panderm) else ([panderm] if os.path.isfile(panderm) else [])
+    roots["panderm"] = found[0] if found else ""
+    print("PanDerm checkpoint:", roots["panderm"] or f"NOT FOUND under {panderm} (stages with 'panderm' will stop)", flush=True)
     json.dump(roots, open(os.path.join(W, "data_roots.json"), "w"), indent=1)
     return roots
 
@@ -74,29 +87,47 @@ def build_caches(roots):
     return meta, ext
 
 
-def cmd(roots, models, budget, strategies, deadline, extra_set=(), out=OUT):
+def settings(roots, blocks):
+    s = [WORKERS]
+    if roots["panderm"]:
+        s.append(f"panderm_checkpoint={roots['panderm']}")
+    if blocks:
+        s.append(f"panderm_trainable_blocks={blocks}")
+    return s
+
+
+def cmd(roots, models, strategies, deadline, blocks, out=OUT, extra_set=()):
     return [sys.executable, "run_experiments.py", "--data-dir", roots["ham"], "--isic2019-dir", roots["isic"],
             "--ph2-dir", roots["ph2"], "--cache-dir", CACHE, "--out-dir", out, "--models", *models,
-            "--budget-models", *(budget or models), "--strategies", *strategies, "--deadline-hours", str(deadline),
-            "--set", *COMMON_SET, *extra_set]
+            "--budget-models", *models, "--strategies", *strategies, "--lr-selection", SELECTION,
+            "--deadline-hours", str(deadline), "--set", *settings(roots, blocks), *extra_set]
+
+
+def select_cmd(roots, models, deadline, blocks):
+    return [sys.executable, os.path.join("scripts", "select_lr.py"), "--data-dir", roots["ham"], "--cache-dir", CACHE,
+            "--models", *models, "--lr-selection", SELECTION, "--deadline-hours", str(deadline),
+            "--set", *settings(roots, blocks)]
 
 
 def benchmark(roots):
+    # first, in its own process and before this one touches the GPU: peak memory of one training step
+    subprocess.run([sys.executable, os.path.join("scripts", "check_gpu_memory.py"),
+                    "--out", os.path.join(RES, "gpu_memory.json")])
     import torch
     print("GPUs:", [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())], flush=True)
     sys.path.insert(0, ".")
-    from config import Config
+    from config import Config, DEFAULT_MODELS
     from data import load_metadata, ImageSet, train_transform
     from models import build_model
-    from train import make_loader
+    from train import make_loader, make_optimizer
     import numpy as np
-    cfg = Config(); cfg.batch_size, cfg.num_workers, cfg.device = 32, 2, "cuda"
+    cfg = Config(); cfg.num_workers, cfg.device = 2, "cuda"      # batch size etc.: the protocol defaults
     meta = load_metadata(roots["ham"])
     imgs = np.load(os.path.join(CACHE, "images_224.npy"), mmap_mode="r")
     ds = ImageSet(imgs, np.arange(1600), meta.label.values[:1600], train_transform())
-    for name in ("resnet50", "efficientnet_b0", "vit_b16", "cnn"):
-        m = build_model(name, 7, True).cuda()
-        opt = torch.optim.Adam(m.parameters(), 1e-4)
+    for name in DEFAULT_MODELS:
+        m = build_model(name, 7, False, cfg).cuda()             # speed does not depend on the weights
+        opt = make_optimizer(m, cfg.lr, cfg)
         scaler = torch.amp.GradScaler("cuda")
         t, n = None, 0
         for i, (x, y) in enumerate(make_loader(ds, cfg, True)):
@@ -108,61 +139,68 @@ def benchmark(roots):
             opt.zero_grad(); scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
             n += len(y)
         torch.cuda.synchronize()
-        print(f"  {name}: {n / (time.time() - t):.0f} img/s training -> ~{5600 / (n / (time.time() - t)):.0f} s per epoch", flush=True)
+        print(f"  {name}: {n / (time.time() - t):.0f} img/s training -> ~{7300 / (n / (time.time() - t)):.0f} s per epoch", flush=True)
         del m
     from diffusion import train_diffusion
-    cfg.diff_resolution, cfg.diff_batch_size, cfg.diff_train_steps = 64, 64, 60
+    steps, cfg.diff_train_steps = cfg.diff_train_steps, 60
     t = time.time()
     train_diffusion(np.asarray(imgs[:512]), meta.label.values[:512], cfg, seed=0)
-    print(f"  diffusion 64px: {(time.time() - t) / 60:.2f} s per step -> 12k steps ~{(time.time() - t) / 60 * 12000 / 3600:.1f} h per fold", flush=True)
+    per_step = (time.time() - t) / 60
+    print(f"  diffusion {cfg.diff_resolution}px: {per_step:.2f} s per step -> {steps} steps ~{per_step * steps / 3600:.1f} h per fold", flush=True)
+
+
+def restore(prev):
+    """Copy the results and diffusion samples of an earlier session of this notebook into place."""
+    import kagglehub
+    root = kagglehub.notebook_output_download(prev)
+    src = glob.glob(os.path.join(root, "**", "results"), recursive=True)
+    if src:
+        shutil.copytree(src[0], RES, dirs_exist_ok=True)
+        for d in glob.glob(os.path.join(os.path.dirname(src[0]), "cache", "diffusion_fold*")):
+            shutil.copytree(d, os.path.join(CACHE, os.path.basename(d)), dirs_exist_ok=True)
+    print("restored:", len(glob.glob(os.path.join(RES, "**", "fold*", "*", "*.json"), recursive=True)), "runs;",
+          "selection file", "present" if os.path.exists(SELECTION) else "absent", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", required=True, choices=["test", "A", "B"])
+    ap.add_argument("--stage", required=True, choices=["test", *STAGES])
     ap.add_argument("--hours", type=float, default=10.5, help="no new runs start after this (Kaggle limit is 12 h)")
-    ap.add_argument("--prev", default="", help="stage B: <user>/<notebook-slug> whose output holds stage A")
+    ap.add_argument("--prev", default="", help="<user>/<notebook-slug> whose output holds the earlier sessions")
+    ap.add_argument("--panderm", default="/kaggle/input", help="folder (or file) with the PanDerm_Base checkpoint")
+    ap.add_argument("--panderm-blocks", type=int, default=0, choices=[0, 4],
+                    help="4 only if the memory check of --stage test said that full fine-tuning does not fit")
     a = ap.parse_args()
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
-    roots = download()
-    meta, ext = build_caches(roots)
+    roots = download(a.panderm)
+    build_caches(roots)
+    if a.prev:
+        restore(a.prev)
     if a.stage == "test":
         benchmark(roots)
         return
-    if a.stage == "B":   # restore stage A's results and diffusion samples from the earlier notebook version
-        import kagglehub
-        prev = kagglehub.notebook_output_download(a.prev) if a.prev else None
-        src = glob.glob(os.path.join(prev, "**", "results", "main"), recursive=True) if prev else []
-        if src and not os.path.exists(os.path.join(OUT, "config.json")):
-            shutil.copytree(src[0], OUT, dirs_exist_ok=True)
-            for d in glob.glob(os.path.join(os.path.dirname(os.path.dirname(src[0])), "cache", "diffusion_fold*")):
-                shutil.copytree(d, os.path.join(CACHE, os.path.basename(d)), dirs_exist_ok=True)
-            print("restored stage A:", len(glob.glob(os.path.join(OUT, "fold*", "*", "*.json"))), "runs", flush=True)
     procs = []
-    for gpu, (models, budget, strategies, extra, _) in enumerate(STAGES[a.stage]):
+    for gpu, (models, strategies) in enumerate(STAGES[a.stage]):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu))
-        if a.stage == "B" and gpu == 1:      # GPU1 also runs the sensitivity analysis afterwards (ResNet50)
-            script = [cmd(roots, models, budget, strategies, a.hours)]
-            for param, vals, strats in SENS:
-                for v in vals:
-                    script.append(cmd(roots, ["resnet50"], ["resnet50"], strats, a.hours, [f"{param}={v}"],
-                                      out=os.path.join(W, "results", "sens", f"{param}={v}")))
-            sh = os.path.join(W, "gpu1_B.sh")
-            open(sh, "w").write("\n".join(" ".join(f"'{x}'" for x in c) for c in script) + "\n")
-            run = ["bash", sh]
+        if a.stage == "select":
+            script = [select_cmd(roots, models, a.hours, a.panderm_blocks)]
+        elif a.stage == "seeds":
+            script = [cmd(roots, models, strategies, a.hours, a.panderm_blocks, out=os.path.join(SEEDS, f"seed{s}"),
+                          extra_set=[f"train_seed={s}"]) for s in EXTRA_TRAIN_SEEDS]
         else:
-            run = cmd(roots, models, budget, strategies, a.hours)
-        log = open(os.path.join(W, f"log_{a.stage}_gpu{gpu}.txt"), "w")
-        procs.append(subprocess.Popen(run, env=env, stdout=log, stderr=subprocess.STDOUT))
-        time.sleep(60)          # let the first process write folds/config before the second starts
+            script = [cmd(roots, models, strategies, a.hours, a.panderm_blocks)]
+        sh = os.path.join(W, f"gpu{gpu}_{a.stage}.sh")
+        open(sh, "w").write("\n".join(" ".join(f"'{x}'" for x in c) for c in script) + "\n")
+        log = open(os.path.join(W, f"log_{a.stage}_gpu{gpu}.txt"), "a")
+        procs.append(subprocess.Popen(["bash", sh], env=env, stdout=log, stderr=subprocess.STDOUT))
     while any(p.poll() is None for p in procs):
         time.sleep(300)
-        done = len(glob.glob(os.path.join(OUT, "fold*", "*", "*.json")))
+        done = len(glob.glob(os.path.join(RES, "**", "fold*", "*", "*.json"), recursive=True))
         print(f"[{time.strftime('%H:%M')}] finished runs: {done}", flush=True)
     print("exit codes:", [p.returncode for p in procs], flush=True)
-    sens = os.path.join(W, "results", "sens")
-    subprocess.run([sys.executable, "analyze.py", "--results", OUT, "--cache-dir", CACHE]
-                   + (["--sensitivity", sens] if os.path.isdir(sens) else []))
+    if glob.glob(os.path.join(OUT, "fold*", "*", "*.json")):
+        subprocess.run([sys.executable, "analyze.py", "--results", OUT, "--cache-dir", CACHE, "--lr-selection", SELECTION]
+                       + (["--seed-noise", SEEDS] if os.path.isdir(SEEDS) else []))
     for d in glob.glob(os.path.join(CACHE, "diffusion_fold*")):   # drop the large weights, keep samples
         for f in glob.glob(os.path.join(d, "unet_ema.pt")):
             os.remove(f)

@@ -1,10 +1,21 @@
-"""Smoke-test data. Usage:
+"""Smoke-test data. The whole pipeline on CPU (hyper-parameter selection, every condition, the three extra
+seeds, the analysis; 105 runs + 15 seed runs, about 45 minutes on a desktop CPU), numbers meaningless:
+
+    bash tests/smoke.sh                      # writes to smoke_tmp/ ; PYTHON=<interpreter> to choose one
+
+or step by step:
+
     python tests/make_synthetic_data.py data/SYNTH
+    python scripts/select_lr.py --data-dir data/SYNTH --cache-dir cache_s --models cnn --num-workers 0 \
+        --no-pretrained --lr-selection results/smoke_lr_selection.json --set max_epochs=2 patience=1
     python run_experiments.py --data-dir data/SYNTH --isic2019-dir data/SYNTH_ISIC2019 --ph2-dir data/SYNTH_PH2 \
         --cache-dir cache_s --out-dir results/smoke --models cnn --budget-models cnn --num-workers 0 --no-pretrained \
-        --set max_epochs=1 patience=1 al_epochs_per_round=1 st_epochs_per_round=1 st_iterations=2 gan_epochs=1 \
-        gan_min_steps=2 synth_target_per_class=40 diff_train_steps=3 diff_resolution=32 diff_sample_steps=2 \
+        --lr-selection results/smoke_lr_selection.json --no-quality \
+        --set max_epochs=2 patience=1 crt_epochs=1 al_epochs_per_round=1 st_epochs_per_round=1 st_iterations=2 \
+        synth_target_per_class=40 diff_train_steps=3 diff_resolution=32 diff_sample_steps=2 \
         fixmatch_epochs=1 bald_mc_samples=2 quality_samples=8
+
+(--no-quality skips FID/KID/SSIM, whose Inception network is downloaded on first use.)
 """
 """Create a tiny fake dataset with the HAM10000 layout, for smoke-testing the pipeline only.
 

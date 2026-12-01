@@ -1,10 +1,16 @@
 """Aggregate all runs into the manuscript's tables, statistics, figures and generated sentences.
 
-    python analyze.py --results results/main --cache-dir cache [--sensitivity results/sens]
+    python analyze.py --results results/main --cache-dir cache --seed-noise results/seed_noise \
+        [--sensitivity results/sens] [--lr-selection results/lr_selection.json]
 
-Writes to <results>/analysis/: per_run_metrics.csv, summary.csv, comparisons.csv, per_class_f1.csv,
-external_metrics.csv, values.json (all numbers/sentences used by fill_documents.py), fig_*.png (300 dpi)
-and Supplementary_Material.docx.
+Statistics follow ANALYSIS_PLAN.md: macro-F1 on pooled out-of-fold predictions, paired lesion-clustered
+bootstrap, Holm within four fixed families (full-label, label-budget, external ISIC 2019, external PH2),
+and the decision rule "Holm-adjusted bootstrap p < 0.05 AND |delta| above the seed-noise floor
+(2 x SD of the baseline over the 3 extra training seeds in --seed-noise)".
+
+Writes to <results>/analysis/: per_run_metrics.csv, summary.csv, comparisons.csv, comparisons_external.csv,
+seed_noise.csv, per_class_f1.csv, external_metrics.csv, values.json (all numbers/sentences used by
+fill_documents.py), fig_*.png (300 dpi) and Supplementary_Material.docx.
 """
 import argparse
 import glob
@@ -18,20 +24,27 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.stats import binomtest
-from sklearn.metrics import roc_curve, auc as sk_auc
+from sklearn.metrics import roc_auc_score, roc_curve, auc as sk_auc
 
-from config import CLASSES, MODELS, STRATEGIES, FULL_STRATEGIES, BUDGET_STRATEGIES
+from config import (CLASSES, MODELS, STRATEGIES, FULL_STRATEGIES, DEFAULT_FULL_STRATEGIES, BUDGET_STRATEGIES,
+                    EXTRA_TRAIN_SEEDS)
 from metrics import compute_metrics, binary_melanoma_metrics, confusion
 from models import DISPLAY_NAMES
+from runinfo import read_process_configs, config_differences
 
 C = len(CLASSES)
+MEL = CLASSES.index("mel")
 MKEY = {"cnn": "CNN", "resnet50": "RES", "inceptionv3": "INC", "mobilenetv2": "MOB", "efficientnet_b0": "EFF",
-        "vit_b16": "VIT"}
+        "vit_b16": "VIT", "convnext_tiny": "CNX", "dinov2_vitb14": "DIN", "panderm": "PAN"}
 SKEY = {"baseline": "BASE", "cwl": "CWL", "focal": "FOC", "oversample": "OVS", "dcgan": "DCG", "diffusion": "DIF",
+        "logit_adjusted_loss": "LAL", "ldam_drw": "LDM", "crt": "CRT", "posthoc_la": "PLA", "balanced_softmax": "BSM",
         "sup50": "SUP", "selftrain": "ST", "st_cwl": "STC", "fixmatch": "FXM", "random": "RND", "al_lc": "ALC",
         "al_entropy": "ALE", "al_bald": "ALB", "al_coreset": "ALS", "al_cwl": "ALW"}
 SNAME = {"baseline": "Baseline", "cwl": "Class-weighted loss", "focal": "Focal loss", "oversample": "Oversampling",
-         "dcgan": "DCGAN augmentation", "diffusion": "Diffusion augmentation", "sup50": "Supervised (50%)",
+         "dcgan": "DCGAN augmentation", "diffusion": "Diffusion augmentation",
+         "logit_adjusted_loss": "Logit-adjusted loss", "ldam_drw": "LDAM-DRW", "crt": "Classifier re-training",
+         "posthoc_la": "Post-hoc logit adjustment", "balanced_softmax": "Balanced softmax",
+         "sup50": "Supervised (50%)",
          "selftrain": "Self-training", "st_cwl": "Self-training + CWL", "fixmatch": "FixMatch",
          "random": "Random sampling", "al_lc": "AL: least confidence", "al_entropy": "AL: entropy",
          "al_bald": "AL: BALD", "al_coreset": "AL: core-set", "al_cwl": "AL: least confidence + CWL"}
@@ -39,10 +52,14 @@ METRICS = {"accuracy": "ACC", "balanced_accuracy": "BACC", "macro_f1": "MF1", "m
            "mel_auc": "MAUC", "mel_sens_at_spec80": "MSENS", "mel_spec_at_sens90": "MSPEC", "ece": "ECE",
            "brier": "BRIER"}
 PCT = {"accuracy", "balanced_accuracy", "mel_sens_at_spec80", "mel_spec_at_sens90"}
-FULL_FAMILY = [(s, "baseline") for s in ["cwl", "focal", "oversample", "dcgan", "diffusion"]]
+# The four Holm families of ANALYSIS_PLAN.md section 6. They are fixed: a condition outside the protocol
+# (dcgan, balanced_softmax) is described but never tested.
+FULL_FAMILY = [(s, "baseline") for s in DEFAULT_FULL_STRATEGIES if s != "baseline"]
 BUDGET_FAMILY = [("selftrain", "sup50"), ("st_cwl", "sup50"), ("fixmatch", "sup50"), ("al_lc", "random"),
                  ("al_entropy", "random"), ("al_bald", "random"), ("al_coreset", "random"), ("al_cwl", "al_lc"),
                  ("st_cwl", "selftrain")]
+EXTERNAL_FAMILIES = {"isic2019": "macro_f1", "ph2": "mel_auc"}      # external set -> statistic of the comparison
+ALPHA = 0.05
 MINORITY = [c for c in CLASSES if c != "nv"]
 
 
@@ -76,12 +93,30 @@ def macro_f1_w(y, pred, w):
     return np.where(d > 0, 2 * tp / np.where(d > 0, d, 1), 0.0).mean()
 
 
-def paired_test(a, b, B, seed):
+def mel_auc_w(y, p_mel, w):
+    """Melanoma-vs-rest AUC with resampling weights (nan if a resample has one class only)."""
+    pos, keep = y == MEL, w > 0
+    if pos[keep].all() or not pos[keep].any():
+        return np.nan
+    return roc_auc_score(pos[keep], p_mel[keep], sample_weight=w[keep])
+
+
+def statistic(y, probs, metric, w=None):
+    """The statistic a comparison is made on: 'macro_f1' (arg-max prediction) or 'mel_auc' (p of melanoma)."""
+    w = np.ones(len(y)) if w is None else w
+    return macro_f1_w(y, probs.argmax(1), w) if metric == "macro_f1" else mel_auc_w(y, probs[:, MEL], w)
+
+
+def paired_test(a, b, B, seed, metric="macro_f1"):
+    """Paired cluster bootstrap of delta = statistic(a) - statistic(b). a, b: dicts with probs, y, image_id
+    and lesion_id (the bootstrap cluster). Returns delta, 95 % percentile interval, two-sided bootstrap p
+    (not below 1/B) and the exact McNemar test on correct/incorrect predictions."""
     ib = {x: j for j, x in enumerate(b["image_id"])}
     pairs = [(i, ib[x]) for i, x in enumerate(a["image_id"]) if x in ib]
     ia, jb = np.array([p[0] for p in pairs]), np.array([p[1] for p in pairs])
     y = a["y"][ia]
-    pa, pb = a["probs"][ia].argmax(1), b["probs"][jb].argmax(1)
+    qa, qb = a["probs"][ia], b["probs"][jb]
+    pa, pb = qa.argmax(1), qb.argmax(1)
     ca, cb = pa == y, pb == y
     n01, n10 = int((~ca & cb).sum()), int((ca & ~cb).sum())
     p_mn = binomtest(min(n01, n10), n01 + n10, 0.5).pvalue if n01 + n10 else 1.0
@@ -90,10 +125,10 @@ def paired_test(a, b, B, seed):
     d_f1, d_acc = np.empty(B), np.empty(B)
     for r in range(B):
         w = rng.multinomial(len(uniq), np.full(len(uniq), 1 / len(uniq)))[inv].astype(float)
-        d_f1[r] = macro_f1_w(y, pa, w) - macro_f1_w(y, pb, w)
+        d_f1[r] = statistic(y, qa, metric, w) - statistic(y, qb, metric, w)
         d_acc[r] = ((w * ca).sum() - (w * cb).sum()) / w.sum()
-    one = np.ones(len(y))
-    return dict(n=len(y), d_macro_f1=macro_f1_w(y, pa, one) - macro_f1_w(y, pb, one),
+    d_f1 = d_f1[~np.isnan(d_f1)]
+    return dict(n=len(y), d_macro_f1=statistic(y, qa, metric) - statistic(y, qb, metric),
                 f1_lo=np.percentile(d_f1, 2.5), f1_hi=np.percentile(d_f1, 97.5), d_acc=ca.mean() - cb.mean(),
                 acc_lo=np.percentile(d_acc, 2.5), acc_hi=np.percentile(d_acc, 97.5), n01=n01, n10=n10,
                 p_mcnemar=p_mn, p_boot=max(min(1.0, 2 * min((d_f1 <= 0).mean(), (d_f1 >= 0).mean())), 1 / B))
@@ -108,11 +143,81 @@ def holm(p):
     return adj
 
 
+def counts(delta, p_holm, floor):
+    """Decision rule of ANALYSIS_PLAN.md section 7: a gain (or loss) counts only if the Holm-adjusted
+    bootstrap p is below 0.05 AND |delta| exceeds the seed-noise floor. Without a floor nothing counts."""
+    return bool(floor is not None and np.isfinite(floor) and p_holm < ALPHA and abs(delta) > floor)
+
+
+def apply_decision_rule(cdf, floors, scope_of):
+    """Holm within each family, then the decision rule. floors: {(model, scope): floor}."""
+    for fam in cdf.family.unique():
+        i = cdf.family == fam
+        cdf.loc[i, "p_mcnemar_holm"] = holm(cdf.loc[i, "p_mcnemar"])
+        cdf.loc[i, "p_boot_holm"] = holm(cdf.loc[i, "p_boot"])
+    cdf["floor"] = [floors.get((r.model, scope_of(r)), np.nan) for r in cdf.itertuples()]
+    cdf["counts"] = [counts(r.d_macro_f1, r.p_boot_holm, r.floor) for r in cdf.itertuples()]
+    return cdf
+
+
+# ------------------------------------------------------------------ external sets and seed noise
+def external_truth(res_dir, name):
+    """Labels and bootstrap clusters of an external set, in the order of the saved probabilities."""
+    path = os.path.join(res_dir, f"external_{name}.csv")
+    if not os.path.exists(path):
+        return None
+    e = pd.read_csv(path)
+    y = e.dx.map({c: i for i, c in enumerate(CLASSES)}).values.astype(int)
+    cluster = (e.cluster_id if "cluster_id" in e.columns else e.image_id).astype(str).values
+    return dict(y=y, image_id=e.image_id.astype(str).values, lesion_id=cluster)
+
+
+def external_ensemble(runs, m, s, name, truth, n_folds):
+    """Mean class probabilities of the fold models of one condition on an external set (None unless every
+    fold is there)."""
+    parts = [runs[k]["ext"][name] for k in sorted(runs) if k[1] == m and k[2] == s and name in runs[k]["ext"]]
+    if truth is None or len(parts) != n_folds or any(len(p) != len(truth["y"]) for p in parts):
+        return None
+    return dict(truth, probs=np.mean(parts, axis=0))
+
+
+def seed_noise_floors(seed_root, models, n_folds):
+    """Seed-noise floor per backbone and scope: 2 x SD (n - 1) of the baseline statistic over the extra
+    training seeds. A backbone without all extra seeds on all folds gets no floor."""
+    rows, floors = [], {}
+    if not seed_root:
+        return floors, pd.DataFrame(rows)
+    stats = {}
+    for seed in EXTRA_TRAIN_SEEDS:
+        d = os.path.join(seed_root, f"seed{seed}")
+        if not glob.glob(os.path.join(d, "fold*", "*", "baseline.json")):
+            continue
+        runs = load_runs(d)
+        for m in models:
+            if sum(1 for k in runs if k[1] == m and k[2] == "baseline") != n_folds:
+                continue
+            p = pooled(runs, m, "baseline")
+            stats.setdefault((m, "internal"), {})[seed] = statistic(p["y"], p["probs"], "macro_f1")
+            for name, metric in EXTERNAL_FAMILIES.items():
+                e = external_ensemble(runs, m, "baseline", name, external_truth(d, name), n_folds)
+                if e is not None:
+                    stats.setdefault((m, name), {})[seed] = statistic(e["y"], e["probs"], metric)
+    for (m, scope), by_seed in sorted(stats.items()):
+        complete = sorted(by_seed) == sorted(EXTRA_TRAIN_SEEDS)
+        vals = [by_seed[s] for s in sorted(by_seed)]
+        floor = 2 * float(np.std(vals, ddof=1)) if complete else np.nan
+        if complete:
+            floors[(m, scope)] = floor
+        rows.append(dict(model=m, scope=scope, metric="macro_f1" if scope == "internal" else EXTERNAL_FAMILIES[scope],
+                         **{f"seed{s}": by_seed.get(s, np.nan) for s in EXTRA_TRAIN_SEEDS}, floor=floor))
+    return floors, pd.DataFrame(rows)
+
+
 # ------------------------------------------------------------------ formatting
 fmt_ms = lambda m, s, pct: f"{100 * m:.1f} ± {100 * s:.1f}" if pct else f"{m:.3f} ± {s:.3f}"
 f_p = lambda p: "< 0.001" if p < 0.001 else f"{p:.3f}"
 f_d = lambda d, lo, hi: f"{d:+.3f} [{lo:+.3f}, {hi:+.3f}]"
-sig = lambda r: r.p_boot_holm < 0.05 and (r.f1_lo > 0 or r.f1_hi < 0)
+sig = lambda r: bool(r.counts)          # the pre-registered decision rule (see counts())
 
 
 def main():
@@ -121,6 +226,9 @@ def main():
     ap.add_argument("--cache-dir", default="cache")
     ap.add_argument("--bootstrap", type=int, default=2000)
     ap.add_argument("--sensitivity", default=None, help="folder with one sub-folder per setting (run_sensitivity.sh)")
+    ap.add_argument("--seed-noise", default=None,
+                    help="folder with seed1/ seed2/ seed3/ (run_seed_noise.sh); without it no gain or loss is counted")
+    ap.add_argument("--lr-selection", default="results/lr_selection.json", help="file written by scripts/select_lr.py")
     a = ap.parse_args()
     out = os.path.join(a.results, "analysis")
     os.makedirs(out, exist_ok=True)
@@ -207,21 +315,66 @@ def main():
         for c in CLASSES:
             V[f"PCF1_{SKEY[s]}_{c.upper()}"] = f"{sub[c].mean():.3f}"
 
-    # ---------------- paired comparisons (two Holm families)
+    # ---------------- completeness: tests are made on all folds only (the families are fixed, section 6)
+    recs = read_process_configs(a.results)
+    n_folds = int(recs[0]["config"]["n_folds"]) if recs else int(df.fold.nunique())
+    done = df.groupby(["model", "strategy"]).fold.nunique()
+    complete = lambda m, s: done.get((m, s), 0) == n_folds
+    partial = [f"{m}/{s} ({k}/{n_folds})" for (m, s), k in done.items() if k < n_folds]
+    V["N_INCOMPLETE"] = str(len(partial))
+    if partial:
+        print(f"WARNING: {len(partial)} conditions do not have all {n_folds} folds and are left out of the tests "
+              f"(they are still in the descriptive tables): {', '.join(partial)}")
+
+    # ---------------- seed-noise floor (ANALYSIS_PLAN.md section 7)
+    floors, floor_df = seed_noise_floors(a.seed_noise, models, n_folds)
+    floor_df.to_csv(os.path.join(out, "seed_noise.csv"), index=False)
+    for (m, scope), f in floors.items():
+        V[f"FLOOR_{MKEY[m]}" if scope == "internal" else f"FLOOR_{scope.upper()}_{MKEY[m]}"] = f"{f:.3f}"
+    V["N_FLOOR_MODELS"] = str(sum(1 for m in models if (m, "internal") in floors))
+    if len(floors) == 0:
+        print("no seed-noise runs (--seed-noise): by the decision rule no gain or loss is counted")
+
+    # ---------------- paired comparisons (Holm families F1 full-label, F2 label-budget)
     comps = []
     for fam, pairs, ms in (("full", FULL_FAMILY, models), ("budget", BUDGET_FAMILY, budget_models)):
         for m in ms:
             for s, ref in pairs:
+                if not (complete(m, s) and complete(m, ref)):
+                    continue
                 A, B = pooled(runs, m, s), pooled(runs, m, ref)
                 if A is not None and B is not None:
                     comps.append(dict(family=fam, model=m, strategy=s, reference=ref,
                                       **paired_test(A, B, a.bootstrap, zlib.crc32(f"{m}|{s}|{ref}".encode()))))
     cdf = pd.DataFrame(comps)
+
+    # ---------------- external comparisons (Holm families E1 ISIC 2019, E2 PH2): ensembles of the fold models
+    ecomps = []
+    for name, metric in EXTERNAL_FAMILIES.items():
+        truth = external_truth(a.results, name)
+        for m in models:
+            B = external_ensemble(runs, m, "baseline", name, truth, n_folds)
+            for s, ref in FULL_FAMILY:
+                A = external_ensemble(runs, m, s, name, truth, n_folds)
+                if A is not None and B is not None:
+                    t = paired_test(A, B, a.bootstrap, zlib.crc32(f"{name}|{m}|{s}|{ref}".encode()), metric)
+                    ecomps.append(dict(family=name, metric=metric, model=m, strategy=s, reference=ref, **t))
+    ecdf = pd.DataFrame(ecomps)
+    if not ecdf.empty:
+        ecdf = apply_decision_rule(ecdf, floors, lambda r: r.family)
+        ecdf = ecdf.rename(columns={"d_macro_f1": "delta", "f1_lo": "lo", "f1_hi": "hi"})
+        ecdf.to_csv(os.path.join(out, "comparisons_external.csv"), index=False)
+        for r in ecdf.itertuples():
+            key = f"ECMP_{r.family.upper()}_{SKEY[r.strategy]}_{MKEY[r.model]}"
+            V[key] = f"{r.delta:+.3f}{'*' if r.counts else ''}\n[{r.lo:+.3f}, {r.hi:+.3f}]"
+            V[key + "_PBS"] = f_p(r.p_boot_holm)
+        for name in EXTERNAL_FAMILIES:
+            sub = ecdf[ecdf.family == name]
+            V[f"N_CMP_{name.upper()}"] = str(len(sub))
+            V[f"N_COUNT_{name.upper()}"] = str(int(sub.counts.sum())) if len(sub) else "0"
+
     if not cdf.empty:
-        for fam in cdf.family.unique():
-            i = cdf.family == fam
-            cdf.loc[i, "p_mcnemar_holm"] = holm(cdf.loc[i, "p_mcnemar"])
-            cdf.loc[i, "p_boot_holm"] = holm(cdf.loc[i, "p_boot"])
+        cdf = apply_decision_rule(cdf, floors, lambda r: "internal")
         cdf.to_csv(os.path.join(out, "comparisons.csv"), index=False)
         for _, r in cdf.iterrows():
             key = f"CMP_{SKEY[r.strategy]}vs{SKEY[r.reference]}_{MKEY[r.model]}"
@@ -297,10 +450,29 @@ def main():
             V[f"Q_{g}_MEAN_{q.upper()}"] = f.format(np.mean(vals)) if vals else "–"
         V[f"Q_{g}_MINUTES"] = f"{np.mean([sum(e.get('train_seconds', 0) + e.get('sample_seconds', 0) for e in r.values()) for r in reps]) / 60:.1f}"
 
-    cfgp = os.path.join(a.results, "config.json")
-    if os.path.exists(cfgp):
-        gpu = json.load(open(cfgp)).get("gpu")
-        V["GPU"] = f"one NVIDIA {gpu.replace('NVIDIA ', '')} GPU" if gpu else "a CPU"
+    # ---------------- what was run: one record per process (config_<hostname>_<pid>_<timestamp>.json)
+    if recs:
+        gpus = sorted({r.get("gpu") for r in recs if r.get("gpu")})
+        V["GPU"] = " and ".join(f"NVIDIA {g.replace('NVIDIA ', '')}" for g in gpus) + " GPUs" if gpus else "a CPU"
+        V["GIT_COMMIT"] = ", ".join(sorted({str(r.get("git_commit"))[:12] for r in recs}))
+        diff = config_differences(recs)
+        json.dump(diff, open(os.path.join(out, "config_differences.json"), "w"), indent=1)
+        V["N_CONFIG_DIFFERENCES"] = str(len(diff))
+        if diff:
+            print(f"WARNING: {len(diff)} settings differ between the {len(recs)} processes of this run: "
+                  f"{', '.join(diff)} (see analysis/config_differences.json)")
+
+    # ---------------- hyper-parameters selected on validation data (scripts/select_lr.py)
+    if a.lr_selection and os.path.exists(a.lr_selection):
+        sel = json.load(open(a.lr_selection))
+        for m, hp in sel.get("selected", {}).items():
+            if m in MKEY:
+                V[f"LR_{MKEY[m]}"] = f"{hp['lr']:g}"
+                V[f"GAMMA_{MKEY[m]}"] = f"{hp['focal_gamma']:g}"
+                V[f"LDAMM_{MKEY[m]}"] = f"{hp['ldam_max_margin']:g}"
+        pd.DataFrame([dict(model=m, hyperparameter=p, **{k: r[k] for k in ("value", "val_macro_f1", "best_epoch")})
+                      for m, t in sel.get("candidates", {}).items() for p, rows_ in t.items() for r in rows_]
+                     ).to_csv(os.path.join(out, "hyperparameter_selection.csv"), index=False)
 
     if a.sensitivity:
         sensitivity(a.sensitivity, df, V, out)
@@ -361,9 +533,11 @@ def sentences(df, edf, cdf, models, budget_models, V):
             return f"{name} reduced macro-F1 significantly relative to {refname} for {len(e['down'])} of {e['n']} architectures ({', '.join(e['down'])}; change {rng})."
         if e["up"] and e["down"]:
             return f"The effect of {name.lower()} depended on the architecture: significant gains for {', '.join(e['up'])} and losses for {', '.join(e['down'])} (change {rng})."
-        return f"{name} did not differ significantly from {refname} for any architecture after Holm correction (change {rng})."
+        return f"{name} did not differ significantly from {refname} for any architecture under the pre-registered decision rule (change {rng})."
     names = {"cwl": "class-weighted loss", "focal": "focal loss", "oversample": "oversampling", "dcgan": "DCGAN augmentation",
-             "diffusion": "diffusion augmentation", "selftrain": "self-training", "st_cwl": "self-training with CWL",
+             "diffusion": "diffusion augmentation", "logit_adjusted_loss": "logit-adjusted loss", "ldam_drw": "LDAM-DRW",
+             "crt": "classifier re-training", "posthoc_la": "post-hoc logit adjustment",
+             "selftrain": "self-training", "st_cwl": "self-training with CWL",
              "fixmatch": "FixMatch", "al_lc": "least-confidence AL", "al_entropy": "entropy AL", "al_bald": "BALD AL",
              "al_coreset": "core-set AL", "al_cwl": "least-confidence AL with CWL"}
     refs = {"baseline": "standard training", "sup50": "supervised training on the same labels",
@@ -392,13 +566,13 @@ def sentences(df, edf, cdf, models, budget_models, V):
         if ns:
             lst = ", ".join(f"{n} {e['mean']:+.3f}" for n, e in ns)
             if len(ns) == len(items):
-                W = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+                W = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine"}
                 parts.append(f"none of the {W.get(len(items), len(items))} {noun} differed significantly from {refname} for any architecture "
-                             f"after Holm correction (mean changes: {lst})")
+                             f"under the pre-registered decision rule (mean changes: {lst})")
             else:
                 names_ = [n for n, _ in ns]
                 who = names_[0] if len(names_) == 1 else ", ".join(names_[:-1]) + " and " + names_[-1]
-                parts.append(f"the differences for {who} were not significant for any architecture after Holm correction "
+                parts.append(f"the differences for {who} were not significant for any architecture under the pre-registered decision rule "
                              f"(mean changes: {', '.join(f'{e[chr(109)+chr(101)+chr(97)+chr(110)]:+.3f}' for _, e in ns)})")
         txt = "; ".join(parts)
         return txt[0].upper() + txt[1:] + "." if txt else ""
@@ -520,7 +694,7 @@ def figures(runs, df, edf, pcf, cdf, models, budget_models, strategies, out, cac
             ax.set_xticks(range(len(ms)), [DISPLAY_NAMES[m] for m in ms], rotation=30, ha="right")
             ax.set_yticks(range(len(rows_)), [f"{SNAME[s]} vs {SNAME[r].lower()}" for s, r in rows_])
             fig.colorbar(im, fraction=0.03, label="Δ macro-F1")
-            ax.set_title("Change in macro-F1 (* Holm-adjusted p < 0.05)")
+            ax.set_title("Change in macro-F1 (* Holm-adjusted p < 0.05 and above the seed-noise floor)")
             save(fig, out, name)
 
     # active learning curves

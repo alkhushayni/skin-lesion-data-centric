@@ -108,10 +108,22 @@ def fold_splits(meta, folds, k, cfg):
     al_init, al_pool = sample_lesions(train, meta, cfg.al_initial_fraction, seed + 1000)
     s = dict(train=train, val=val, test=test, sup50_labelled=labelled50, sup50_unlabelled=unlabelled50,
              al_initial=al_init, al_pool=al_pool)
-    # leakage checks: no lesion may appear in two of train / val / test
-    les = {n: set(meta.lesion_id.iloc[s[n]]) for n in ("train", "val", "test")}
-    assert not (les["train"] & les["val"]) and not (les["train"] & les["test"]) and not (les["val"] & les["test"])
+    check_no_leakage(meta, s)
     return s
+
+
+def check_no_leakage(meta, s):
+    """Stop the run if a lesion appears in two of train / val / test, or if a label-budget subset leaves
+    the training fold. Raised explicitly, so `python -O` cannot switch the check off."""
+    les = {n: set(meta.lesion_id.iloc[s[n]]) for n in ("train", "val", "test")}
+    for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
+        both = les[a] & les[b]
+        if both:
+            raise AssertionError(f"leakage: {len(both)} lesions are in both {a} and {b}, e.g. {sorted(both)[:3]}")
+    train = set(np.asarray(s["train"]).tolist())
+    for n in ("sup50_labelled", "sup50_unlabelled", "al_initial", "al_pool"):
+        if n in s and not set(np.asarray(s[n]).tolist()) <= train:
+            raise AssertionError(f"leakage: {n} holds images outside the training fold")
 
 
 def save_splits(meta, splits, path):

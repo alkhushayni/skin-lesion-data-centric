@@ -1,11 +1,13 @@
 """Run every (fold, model, condition). Resumable: finished runs are skipped.
 
+    python scripts/select_lr.py --data-dir data/HAM10000                      # once: results/lr_selection.json
     python run_experiments.py --data-dir data/HAM10000 --isic2019-dir data/ISIC2019 --ph2-dir data/PH2 \
         --out-dir results/main
 
 Full-label conditions run for every model in --models; label-budget conditions only for --budget-models.
-Per run: <out-dir>/fold<k>/<model>/<condition>.npz (test + external probabilities) and .json (metrics,
-history, timing, details).
+Per run: <out-dir>/fold<k>/<model>/<condition>.npz (test, validation and external probabilities) and .json
+(metrics, history, timing, details). Per process: <out-dir>/config_<hostname>_<pid>_<timestamp>.json with the
+git commit, models, budget models, strategies, folds and every setting used.
 """
 import argparse
 import json
@@ -16,41 +18,59 @@ import time
 import numpy as np
 import torch
 
-from config import Config, MODELS, STRATEGIES, FULL_STRATEGIES, BUDGET_STRATEGIES, AL_STRATEGIES
+from config import Config, MODELS, STRATEGIES, FULL_STRATEGIES, AL_STRATEGIES, REQUIRES, SELECTED_HPARAMS
 from data import load_metadata, build_cache, make_folds, fold_splits, save_splits
+from models import require_weights
+from runinfo import write_process_config, load_selection, resolve_hparams
 import strategies as S
+
+
+def add_common_args(ap, cfg):
+    ap.add_argument("--data-dir", default=cfg.data_dir)
+    ap.add_argument("--cache-dir", default=cfg.cache_dir)
+    ap.add_argument("--models", nargs="+", default=cfg.models, choices=MODELS)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--num-workers", type=int, default=cfg.num_workers)
+    ap.add_argument("--no-pretrained", action="store_true", help="random init (smoke tests only)")
+    ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="override any Config field")
+    ap.add_argument("--lr-selection", default=cfg.lr_selection,
+                    help="file written by scripts/select_lr.py (learning rate, focal gamma, LDAM margin per backbone)")
+
+
+def apply_common_args(cfg, a):
+    """Copy the shared arguments into cfg; returns the names given with --set."""
+    cfg.data_dir, cfg.cache_dir, cfg.models = a.data_dir, a.cache_dir, a.models
+    cfg.device, cfg.num_workers, cfg.lr_selection = a.device, a.num_workers, a.lr_selection
+    explicit = []
+    for kv in a.set:
+        k, v = kv.split("=", 1)
+        old = getattr(cfg, k)
+        setattr(cfg, k, v.lower() in ("1", "true", "yes") if isinstance(old, bool) else type(old)(v))
+        explicit.append(k)
+    if cfg.device == "cpu":
+        cfg.amp = False
+    return explicit
 
 
 def parse():
     cfg = Config()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-dir", default=cfg.data_dir)
+    add_common_args(ap, cfg)
     ap.add_argument("--isic2019-dir", default=cfg.isic2019_dir)
     ap.add_argument("--ph2-dir", default=cfg.ph2_dir)
-    ap.add_argument("--cache-dir", default=cfg.cache_dir)
     ap.add_argument("--out-dir", default=cfg.out_dir)
-    ap.add_argument("--models", nargs="+", default=cfg.models, choices=MODELS)
     ap.add_argument("--budget-models", nargs="+", default=cfg.budget_models, choices=MODELS)
     ap.add_argument("--strategies", nargs="+", default=cfg.strategies, choices=STRATEGIES)
     ap.add_argument("--folds", nargs="+", type=int, default=cfg.folds)
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--num-workers", type=int, default=cfg.num_workers)
-    ap.add_argument("--no-pretrained", action="store_true", help="random init (smoke tests only)")
+    ap.add_argument("--no-lr-selection", action="store_true",
+                    help="use the config defaults where the selection file has no value (smoke tests, sensitivity runs)")
     ap.add_argument("--no-quality", action="store_true", help="skip FID/KID/SSIM (smoke tests only)")
-    ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="override any Config field")
     ap.add_argument("--deadline-hours", type=float, default=0, help="do not START new runs after this many hours (0 = none)")
     ap.add_argument("--skip-cache-build", action="store_true", help="fail instead of building the image cache")
     a = ap.parse_args()
-    cfg.data_dir, cfg.isic2019_dir, cfg.ph2_dir = a.data_dir, a.isic2019_dir, a.ph2_dir
-    cfg.cache_dir, cfg.out_dir = a.cache_dir, a.out_dir
-    cfg.models, cfg.budget_models, cfg.strategies, cfg.folds = a.models, a.budget_models, a.strategies, a.folds
-    cfg.device, cfg.num_workers = a.device, a.num_workers
-    for kv in a.set:
-        k, v = kv.split("=", 1)
-        old = getattr(cfg, k)
-        setattr(cfg, k, v.lower() in ("1", "true", "yes") if isinstance(old, bool) else type(old)(v))
-    if cfg.device == "cpu":
-        cfg.amp = False
+    cfg.isic2019_dir, cfg.ph2_dir, cfg.out_dir = a.isic2019_dir, a.ph2_dir, a.out_dir
+    cfg.budget_models, cfg.strategies, cfg.folds = a.budget_models, a.strategies, a.folds
+    a.explicit = apply_common_args(cfg, a)
     return cfg, a
 
 
@@ -74,24 +94,46 @@ def jsonable(o):
     return o
 
 
+def run_order(strategies):
+    """Command-line order, except that a condition runs after the one it starts from (config.REQUIRES)."""
+    order = list(dict.fromkeys(strategies))
+    for s in list(order):
+        need = REQUIRES.get(s)
+        if need in order and order.index(need) > order.index(s):
+            order.remove(need)
+            order.insert(order.index(s), need)
+    return order
+
+
+def environment():
+    return dict(torch=torch.__version__, cuda=torch.version.cuda,
+                gpu=torch.cuda.get_device_name(0) if torch.cuda.is_available() else None)
+
+
 def main():
     cfg, a = parse()
+    require_weights(cfg.models, cfg, not a.no_pretrained)
+    selection = load_selection(cfg.lr_selection)
+    hparams = {m: resolve_hparams(cfg, m, selection, a.explicit, require=not a.no_lr_selection) for m in cfg.models}
     os.makedirs(cfg.out_dir, exist_ok=True)
-    json.dump(dict(cfg.to_dict(), pretrained=not a.no_pretrained, torch=torch.__version__, cuda=torch.version.cuda,
-                   gpu=torch.cuda.get_device_name(0) if torch.cuda.is_available() else None),
-              open(os.path.join(cfg.out_dir, "config.json"), "w"), indent=1)
-    seed_everything(cfg.seed)
+    rec = write_process_config(cfg.out_dir, cfg, dict(pretrained=not a.no_pretrained, hparams=hparams,
+                                                      lr_selection_used=bool(selection), **environment()))
+    print(f"configuration of this process: {rec}")
+    for m, hp in hparams.items():
+        print(f"  {m}: " + ", ".join(f"{k}={hp[k]:g}" for k in SELECTED_HPARAMS))
+    seed_everything(cfg.run_seed)
     meta = load_metadata(cfg.data_dir)
     print(f"{len(meta)} images, {meta.lesion_id.nunique()} lesions; {meta.dx.value_counts().to_dict()}")
     images = build_cache(meta, cfg.cache_dir, cfg.image_size)
     from external import load_external
     external = load_external(cfg, set(meta.image_id))
     for name, (m, _) in external.items():
-        m[["image_id", "dx"]].to_csv(os.path.join(cfg.out_dir, f"external_{name}.csv"), index=False)
-    folds = make_folds(meta, cfg.n_folds, cfg.seed)
+        cols = [c for c in ("image_id", "dx", "cluster_id") if c in m.columns]
+        m[cols].to_csv(os.path.join(cfg.out_dir, f"external_{name}.csv"), index=False)
+    folds = make_folds(meta, cfg.n_folds, cfg.seed)                 # splits never depend on train_seed
     meta.assign(fold=folds)[["image_id", "lesion_id", "dx", "fold"]].to_csv(os.path.join(cfg.out_dir, "folds.csv"),
                                                                            index=False)
-    order = list(dict.fromkeys(cfg.strategies))          # command-line order; sup50 must precede selftrain
+    order = run_order(cfg.strategies)
     for k in cfg.folds:
         splits = fold_splits(meta, folds, k, cfg)
         save_splits(meta, splits, os.path.join(cfg.out_dir, "splits", f"fold{k}.json"))
@@ -109,8 +151,8 @@ def main():
                 if os.path.exists(out + ".json"):
                     print(f"  skip fold{k}/{m}/{st} (done)")
                     continue
-                seed_everything(cfg.seed + 10 * k)
-                ctx = S.FoldContext(images, meta, splits, cfg, k, m, not a.no_pretrained, work, external)
+                seed_everything(cfg.run_seed + 10 * k)
+                ctx = S.FoldContext(images, meta, splits, cfg, k, m, not a.no_pretrained, work, external, hparams[m])
                 tag = f"[f{k} {m} {st}]"
                 print(f"  run {tag}", flush=True)
                 t0 = time.time()
@@ -122,19 +164,22 @@ def main():
                     synth[st] = gen(images, meta, splits["train"], cfg, k, cfg.cache_dir, compute_quality=not a.no_quality)
                     json.dump(synth[st][2], open(os.path.join(cfg.out_dir, f"{st}_report_fold{k}.json"), "w"), indent=1)
                 res = S.run(ctx, st, tag, synth.get(st))
-                test_idx = splits["test"]
+                test_idx, val_idx = splits["test"], splits["val"]
                 arrays = dict(probs=res["probs"].astype(np.float32), y=meta.label.values[test_idx],
-                              image_id=meta.image_id.values[test_idx], lesion_id=meta.lesion_id.values[test_idx])
+                              image_id=meta.image_id.values[test_idx], lesion_id=meta.lesion_id.values[test_idx],
+                              val_probs=res["val_probs"].astype(np.float32), val_y=meta.label.values[val_idx])
                 for name, p in res["external_probs"].items():
                     arrays[f"ext_{name}"] = p.astype(np.float32)
                 np.savez_compressed(out + ".npz", **arrays)
-                info = {kk: v for kk, v in res.items() if kk not in ("probs", "external_probs")}
-                info.update(fold=k, model=m, strategy=st, wall_seconds=time.time() - t0)
+                info = {kk: v for kk, v in res.items() if kk not in ("probs", "val_probs", "external_probs")}
+                info.update(fold=k, model=m, strategy=st, wall_seconds=time.time() - t0, hparams=hparams[m],
+                            train_seed=cfg.train_seed, config_file=os.path.basename(rec))
                 json.dump(jsonable(info), open(out + ".json", "w"), indent=1)
                 tm = res["test_metrics"]
                 print(f"  done {tag}  acc {tm['accuracy']:.4f}  macroF1 {tm['macro_f1']:.4f}  mcc {tm['mcc']:.4f}", flush=True)
             # temporary checkpoints are removed once everything that needs them has finished
-            needs = {"_sup50_state.pt": ["selftrain", "st_cwl"], "_al_init_state.pt": AL_STRATEGIES}
+            needs = {"_sup50_state.pt": ["selftrain", "st_cwl"], "_al_init_state.pt": AL_STRATEGIES,
+                     "_baseline_state.pt": ["crt"]}
             for f, users in needs.items():
                 p = os.path.join(work, f)
                 if os.path.exists(p) and all(os.path.exists(os.path.join(work, s + ".json"))
