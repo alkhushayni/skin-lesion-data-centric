@@ -22,7 +22,7 @@ DEFAULT_FULL_STRATEGIES = ["baseline", "cwl", "focal", "oversample", "diffusion_
                            "ldam_drw", "crt", "posthoc_la"]                                 # protocol v2
 EXTRA_FULL_STRATEGIES = ["dcgan", "balanced_softmax", "diffusion"]   # kept in the code, not part of protocol v2
 FULL_STRATEGIES = DEFAULT_FULL_STRATEGIES + EXTRA_FULL_STRATEGIES
-# label-budget regime (ANALYSIS_PLAN.md, Deviation 2): every condition is run once per budget of
+# label-budget regime (ANALYSIS_PLAN.md, Amendment 2): every condition is run once per budget of
 # Config.label_budget; the run of a condition at a budget is named <condition>_b<percent> (run_name)
 DEFAULT_BUDGET_STRATEGIES = ["sup", "selftrain", "fixmatch_da",
                              "random", "al_entropy", "al_bald", "al_coreset"]               # protocol v2

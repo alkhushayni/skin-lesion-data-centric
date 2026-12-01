@@ -189,7 +189,7 @@ def write_supplement(out, res_dir):
                         "identifier, by image otherwise; Holm-adjusted within each family; 'meaningful' as in Table S3 "
                         "with the seed-noise floor of the same analysis). E1 and E2 are the pre-registered families; "
                         "the others are those of Amendment 1 (E3 Derm7pt; EB1 to EB3 the label-budget comparisons on "
-                        "the three sets, each family over all label budgets and each comparison against the reference "
+                        "the three sets; Amendment 2: each family over all label budgets and each comparison against the reference "
                         "of the same budget; per site; EM-adapted priors)", 2)
         _table(doc, ["Family", "Set", "Site", "Priors", "Statistic", "Model", "Condition", "Reference", "n", "Δ [95% CI]",
                      "p (bootstrap, Holm)", "Bootstrap unit", "Seed-noise floor", "Meaningful", "p (McNemar, Holm)",

@@ -1,6 +1,24 @@
 """FixMatch (Sohn et al., 2020): confidence-thresholded pseudo-labels from weakly augmented views,
 consistency on strongly augmented views of the same unlabelled images. With a target prior
-(condition `fixmatch_da`): distribution alignment as in ReMixMatch (Berthelot et al., 2020)."""
+(condition `fixmatch_da`): distribution alignment as in ReMixMatch (Berthelot et al., ICLR 2020).
+
+Distribution alignment was checked (2026-12-01) against section 3.1.2 and Algorithm 1 of the paper (arXiv
+1911.09785) and against the published code, github.com/google-research/remixmatch (libml/layers.py:
+PMovingAverage, PData; remixmatch_no_cta.py: guess_label and the post-step update). The same here:
+  - q~ = Normalize(q x p(y) / p~(y)) for the prediction q on the weakly augmented unlabelled image, with
+    1e-6 added to both terms of the ratio;
+  - p~(y): the mean of the unaligned predictions on unlabelled images over the last 128 batches (a buffer of
+    128 batch means that starts uniform); a batch is aligned with the buffer of the batches before it and
+    enters the buffer afterwards;
+  - p(y): the class distribution of the labelled images, not uniform.
+Different, and why: (1) p(y) is the class frequencies of the labelled subset, computed once; the published
+code uses a given class distribution where it has one and otherwise estimates it from the labels of the
+labelled batches (decay 0.999, starting uniform), which converges to the same frequencies. (2) ReMixMatch
+sharpens the aligned guess; FixMatch has no sharpening: the confidence threshold and the arg-max are applied
+to the aligned probabilities. (3) Only the weak view of an unlabelled image is predicted for the guess, so
+only its prediction enters p~(y).
+The USB library (microsoft/Semi-supervised-learning) was read for comparison; it differs from the paper (its
+ReMixMatch uses an exponential average instead of 128 batches and updates before aligning) and is not followed."""
 import copy
 import time
 
@@ -39,28 +57,49 @@ class UnlabelledPair(Dataset):
         return self.weak(x), self.strong(x)
 
 
+DA_EPS = 1e-6                                         # added to both terms of the ratio (published code)
+
+
 def align_distribution(probs, model_prior, target_prior):
-    """Distribution alignment of ReMixMatch (Berthelot et al., 2020): q_c proportional to
-    p_c x target_c / model_c, where model_c is the running mean of the model's predictions on unlabelled
-    images and target_c the class frequency of the labelled images."""
-    q = probs * (target_prior + 1e-6) / (model_prior + 1e-6)
+    """q~ = Normalize(q x p(y) / p~(y)): every row of `probs` (q) times the target class distribution
+    p(y), divided by the model's marginal on unlabelled data p~(y), renormalised to sum to 1."""
+    q = probs * (target_prior + DA_EPS) / (model_prior + DA_EPS)
     return q / q.sum(1, keepdim=True)
 
 
 class PredictionAverage:
-    """Mean of the model's class probabilities on the unlabelled images over the last `window` batches
-    (ReMixMatch uses 128). It starts uniform, as in the reference implementation."""
+    """p~(y): mean of the model's class probabilities on the unlabelled images over the last `window`
+    batches (128 in ReMixMatch). The buffer holds one batch mean per row and starts uniform, so until
+    `window` batches were seen the mean still holds uniform rows (PMovingAverage of the published code)."""
 
     def __init__(self, n_classes, window, device):
         self.buffer = torch.full((window, n_classes), 1.0 / n_classes, device=device)
         self.i = 0
 
     def value(self):
-        return self.buffer.mean(0)
+        v = self.buffer.mean(0)
+        return v / v.sum()
 
     def update(self, probs):
-        self.buffer[self.i % len(self.buffer)] = probs.mean(0)
+        self.buffer[self.i % len(self.buffer)] = probs.mean(0)      # replaces the oldest batch
         self.i += 1
+
+
+class DistributionAlignment:
+    """Distribution alignment over one training run. target_prior = p(y), the class distribution of the
+    labelled images (never uniform by default, never from unlabelled, validation or test labels).
+    Calling it with the predictions of a batch of weakly augmented unlabelled images returns the aligned
+    probabilities, computed with p~(y) of the EARLIER batches; the batch enters p~(y) afterwards."""
+
+    def __init__(self, target_prior, window, device):
+        target = torch.as_tensor(np.asarray(target_prior), dtype=torch.float32, device=device)
+        self.target = target / target.sum()
+        self.average = PredictionAverage(len(target), window, device)
+
+    def __call__(self, probs):
+        aligned = align_distribution(probs, self.average.value(), self.target)
+        self.average.update(probs)                    # the unaligned predictions, after they were aligned
+        return aligned
 
 
 def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag="", target_prior=None):
@@ -80,10 +119,7 @@ def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag=
     val_y = val_ds.all_labels()
     hist = dict(epoch=[], loss_l=[], loss_u=[], mask_rate=[], val_macro_f1=[])
     best, best_state, bad, t0 = -1.0, None, 0, time.time()
-    da = target_prior is not None
-    if da:
-        target = torch.as_tensor(np.asarray(target_prior), dtype=torch.float32, device=dev)
-        average = PredictionAverage(len(target), cfg.fixmatch_da_window, dev)
+    align = DistributionAlignment(target_prior, cfg.fixmatch_da_window, dev) if target_prior is not None else None
     for ep in range(1, cfg.fixmatch_epochs + 1):
         model.train()
         sl = su = sm = 0.0
@@ -100,10 +136,8 @@ def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag=
             lx, lw, ls = logits.float().split([len(x), len(uw), len(us)])
             loss_l = F.cross_entropy(lx, y)
             probs = torch.softmax(lw.detach(), 1)
-            if da:                                    # align with the average of the earlier batches, then add this one
-                raw = probs
-                probs = align_distribution(raw, average.value(), target)
-                average.update(raw)
+            if align is not None:                     # fixmatch_da: threshold and arg-max on the aligned probabilities
+                probs = align(probs)
             conf, pl = probs.max(1)
             mask = (conf >= cfg.fixmatch_threshold).float()
             loss_u = (F.cross_entropy(ls, pl, reduction="none") * mask).mean()

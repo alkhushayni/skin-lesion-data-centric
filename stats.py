@@ -5,7 +5,7 @@ Paired comparisons
     external: mean class probabilities of the 5 fold models. Full-label comparisons (the 8 of F1): E1
               ISIC 2019, E2 PH2; Amendment 1: E3 Derm7pt. Label-budget comparisons (those of F2, Amendment 1):
               EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt.
-    Label budgets (Deviation 2 of the plan): the label-budget conditions are run at each budget of
+    Label budgets (Amendment 2 of the plan): the label-budget conditions are run at each budget of
     config.DEFAULT_LABEL_BUDGETS and a run is named <condition>_b<percent>. A comparison is made at one budget,
     against the reference of the same budget (BUDGET_PAIRS at every budget = BUDGET_FAMILY). F2 is one family
     over all budgets, and so is each EB family: EB1, EB2 and EB3 are the three external sets, not the three
@@ -58,7 +58,7 @@ PROTOCOL_FULL = list(dict.fromkeys(REPLACED.get(s, s) for s in DEFAULT_FULL_STRA
 # Every condition the tables know, protocol conditions first. A full-label condition outside the protocol
 # (dcgan, balanced_softmax, diffusion) is described but never tested.
 FULL_CONDITIONS = PROTOCOL_FULL + [s for s in FULL_STRATEGIES if s not in PROTOCOL_FULL]
-# Label-budget conditions (Deviation 2): the conditions of the protocol first. A condition outside it
+# Label-budget conditions (Amendment 2): the conditions of the protocol first. A condition outside it
 # (st_cwl, fixmatch, al_lc, al_cwl) is described but never tested.
 BUDGET_CONDITIONS = DEFAULT_BUDGET_STRATEGIES + [s for s in BUDGET_STRATEGIES if s not in DEFAULT_BUDGET_STRATEGIES]
 PROTOCOL_BUDGETS = list(DEFAULT_LABEL_BUDGETS)                      # 10 %, 25 %, 50 % of the training fold
@@ -105,7 +105,7 @@ def run_label(name, names):
 
 # ------------------------------------------------------------------ families (fixed, ANALYSIS_PLAN.md section 6)
 FULL_FAMILY = [(s, "baseline") for s in PROTOCOL_FULL if s != "baseline"]
-# Deviation 2: at every budget, each condition against the reference of the same budget (sup for the
+# Amendment 2: at every budget, each condition against the reference of the same budget (sup for the
 # semi-supervised conditions, random for active learning). Nothing is compared across budgets.
 BUDGET_PAIRS = [("selftrain", "sup"), ("fixmatch_da", "sup"), ("al_entropy", "random"), ("al_bald", "random"),
                 ("al_coreset", "random")]
@@ -128,7 +128,7 @@ PLAN_FAMILIES = {
                size=len(FULL_FAMILY) * len(DEFAULT_MODELS)),
 }
 # The comparisons made on an external set. full: the 8 of F1 on every backbone (families E...); budget
-# (Amendment 1, A1.7, with the budgets of Deviation 2): those of F2, i.e. 5 at each of the 3 budgets, on the
+# (Amendment 1, A1.7, with the budgets of Amendment 2): those of F2, i.e. 5 at each of the 3 budgets, on the
 # label-budget backbones (families EB...; one family per external set, over all budgets).
 EXTERNAL_REGIMES = {
     "full": dict(prefix="E", pairs=FULL_FAMILY, size=len(FULL_FAMILY) * len(DEFAULT_MODELS)),

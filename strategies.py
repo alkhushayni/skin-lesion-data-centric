@@ -18,7 +18,7 @@ is computed from the labels of the training images of the fold (ctx.s["train"]) 
   diffusion            + synthetic minority images from one class-conditional DDPM per fold, trained from
                        scratch (diffusion.py); replaced by diffusion_sd
   balanced_softmax     balanced softmax (Ren et al. 2020); the same loss as logit_adjusted_loss with tau = 1
-Label-budget regime (ANALYSIS_PLAN.md, Deviation 2): every condition is run at each budget of
+Label-budget regime (ANALYSIS_PLAN.md, Amendment 2): every condition is run at each budget of
 cfg.label_budget (10 %, 25 %, 50 % of the training fold labelled; whole lesions drawn per class, data.py):
   sup          supervised on the labelled subset of the budget          (reference for the semi-supervised ones)
   selftrain    iterative pseudo-labelling of the other training images, starting from sup of the same budget

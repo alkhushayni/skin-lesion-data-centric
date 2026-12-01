@@ -13,7 +13,7 @@ sets (ISIC 2019, Derm7pt): the prior-shift analysis (raw, EM-adapted and oracle 
 analyses per site (BCN, MSK). The synthetic-image condition of the full-label families is `diffusion_sd`
 (Deviation 1 of the plan); `diffusion`, `dcgan` and `balanced_softmax` are described and never tested.
 
-Label budgets (Deviation 2 of the plan): a label-budget run is the file <condition>_b<percent>.npz/.json
+Label budgets (Amendment 2 of the plan): a label-budget run is the file <condition>_b<percent>.npz/.json
 (al_bald_b10 = al_bald at the 10 % budget; config.parse_run_name). In every table the run name is the
 "strategy"; a comparison is made at one budget against the reference of the same budget (sup or random),
 F2 is one Holm family over all budgets, and EB1, EB2, EB3 are one family per external set over all budgets.

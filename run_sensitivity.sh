@@ -3,7 +3,7 @@
 # Main-setting values come from results/main; each alternative value is run here. Descriptive only, no tests.
 # The learning rate, focal gamma and LDAM margin are no longer varied here: they are selected on validation
 # data (scripts/select_lr.py) and the whole candidate table is reported.
-# The self-training threshold is varied at the 50 % label budget only (ANALYSIS_PLAN.md, Deviation 2).
+# The self-training threshold is varied at the 50 % label budget only (ANALYSIS_PLAN.md, Amendment 2).
 # Usage: bash run_sensitivity.sh data/HAM10000
 set -e
 DATA=${1:-data/HAM10000}
