@@ -17,15 +17,15 @@ from stats import (BUDGET_FAMILY, BUDGET_PAIRS, EXTERNAL_FAMILIES, FULL_FAMILY, 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLAN = open(os.path.join(ROOT, "ANALYSIS_PLAN.md"), encoding="utf-8").read().replace("\r\n", "\n")
-ORIGINAL, AMENDMENT = PLAN.split("## Amendment 1", 1)
-# Deviation 2 (section 10): the three label budgets and the conditions of the label-budget arm
-DEVIATION_2 = ORIGINAL.split("### Deviation 2", 1)[1].split("\n---\n")[0]
+ORIGINAL, AMENDMENTS = PLAN.split("## Amendment 1", 1)
+# Amendment 2: the three label budgets and the conditions of the label-budget arm
+AMENDMENT, AMENDMENT_2 = AMENDMENTS.split("## Amendment 2", 1)
 BUDGET_RUNS = [run_name(s, b) for b in DEFAULT_LABEL_BUDGETS for s in BUDGET_STRATEGIES]   # every condition, every budget
 C = len(CLASSES)
 
 
-def deviation_2_row(family):
-    line = next(l for l in DEVIATION_2.splitlines() if l.startswith(f"| {family} "))
+def amendment_2_row(family):
+    line = next(l for l in AMENDMENT_2.splitlines() if l.startswith(f"| {family} "))
     return [c.strip() for c in line.strip("|").split("|")]
 
 
@@ -81,10 +81,10 @@ def test_holm_families_match_the_analysis_plan():
     assert FULL_FAMILY == [(stats.REPLACED.get(s, s), "baseline") for s in conds[:-1]] and len(FULL_FAMILY) == 8
     assert PLAN_FAMILIES["F1"]["size"] == int(size) == 32 == len(FULL_FAMILY) * int(backbones)
 
-    # F2: the row of the tag (9 comparisons at one budget, 27) is replaced by Deviation 2 (the next test)
+    # F2: the row of the tag (9 comparisons at one budget, 27) is replaced by Amendment 2 (the next test)
     name, comparisons, backbones, size = plan_row("F2")
     assert name == "F2 label-budget, internal" and len(pairs_of(comparisons)) == 9 and int(size) == 27
-    assert "This replaces the row F2 of section 6 (9 comparisons, 27)" in " ".join(DEVIATION_2.split())
+    assert "This replaces the row F2 of section 6 (9 comparisons, 27)" in " ".join(AMENDMENT_2.split())
 
     for fam, data, metric, phrase in (("E1", "isic2019", "macro_f1", "Delta macro-F1"),
                                       ("E2", "ph2", "mel_auc", "Delta melanoma AUC")):
@@ -99,10 +99,10 @@ def test_holm_families_match_the_analysis_plan():
     assert stats.N_BOOT == 2000 and "2000 resamples" in ORIGINAL and stats.ALPHA == 0.05
 
 
-def test_label_budget_family_is_the_one_of_deviation_2():
-    """Deviation 2: three budgets, 5 comparisons at each (against the reference of the same budget), 3
-    backbones: F2 is one family of 45, read from the text of the deviation."""
-    name, comparisons, budgets, backbones, size = deviation_2_row("F2")
+def test_label_budget_family_is_the_one_of_amendment_2():
+    """Amendment 2: three budgets, 5 comparisons at each (against the reference of the same budget), 3
+    backbones: F2 is one family of 45, read from the text of the amendment."""
+    name, comparisons, budgets, backbones, size = amendment_2_row("F2")
     assert name == "F2 label-budget, internal" and "each at the same budget" in comparisons
     assert pairs_of(comparisons) == BUDGET_PAIRS and len(BUDGET_PAIRS) == 5
     assert int(budgets) == len(DEFAULT_LABEL_BUDGETS) == 3 and int(backbones) == len(Config().budget_models) == 3
@@ -111,16 +111,30 @@ def test_label_budget_family_is_the_one_of_deviation_2():
     assert PLAN_FAMILIES["F2"]["size"] == int(size) == 45 == len(BUDGET_PAIRS) * int(budgets) * int(backbones)
     for s, ref in BUDGET_FAMILY:                              # never across budgets
         assert parse_run_name(s)[1] == parse_run_name(ref)[1]
-    text = " ".join(DEVIATION_2.split())
+    text = " ".join(AMENDMENT_2.split())
     for phrase in ("10 %, 25 % and 50 %", "nothing is compared across budgets", "F2 is one family over the three budgets",
                    "stays one family per external set (EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt)",
                    "half the budget, and not from less than 5 % of the training fold", "6 query rounds of equal size",
                    "end with the same number of labelled images", "whole lesions are drawn class by class from the "
                    "training fold only", "`<condition>_b<percent>`", "(45 each)",
-                   "`st_cwl`, `fixmatch` (without distribution alignment), `al_lc` and `al_cwl` leave the protocol",
+                   "`st_cwl`, `fixmatch` (without distribution alignment), `al_lc` and `al_cwl` are no longer conditions of the protocol",
                    "no label-budget condition is trained with extra seeds", "over the last 128 batches",
-                   "before that code was run on the real data"):
+                   "no result of a real run existed when this was written",
+                   "the tag `analysis-plan-v2` still points to the text of sections 1 to 9",
+                   # distribution alignment as in ReMixMatch (A2.2), the way fixmatch.py does it
+                   "Normalize(q x p(y) / p~(y))", "The 128 entries start uniform",
+                   "a batch is aligned with the mean of the batches before it",
+                   "the class frequencies of the labelled subset of the training fold at that budget",
+                   "It is not uniform", "Both terms of the ratio get 1e-6 added",
+                   "the aligned probabilities are not sharpened"):
         assert phrase in text, phrase
+    # an amendment made before any real experiment, worded as Amendment 1, not a deviation
+    assert AMENDMENT_2.startswith(" (2026-12-01, before any real experiment was run)")
+    assert "Deviation 2" not in PLAN and "deviation" not in AMENDMENT_2.lower()
+    assert [h for h in re.findall(r"^### (Deviation \d+)", PLAN, re.M)] == ["Deviation 1"]
+    assert re.findall(r"^### (A2\.\d) ", AMENDMENT_2, re.M) == ["A2.1", "A2.2", "A2.3", "A2.4", "A2.5"]
+    import fixmatch
+    assert fixmatch.DA_EPS == 1e-6
     cfg = Config()
     assert (cfg.al_initial_share, cfg.al_min_initial_fraction, cfg.al_rounds, cfg.fixmatch_da_window) == (0.5, 0.05, 6, 128)
     assert "(5 %, 12.5 % and 25 % for the three budgets)" in text
@@ -161,7 +175,7 @@ def test_diffusion_sd_takes_the_place_of_diffusion_in_every_full_label_family():
 
 def test_external_label_budget_families_are_the_ones_of_the_amendment():
     """A1.7: EB1, EB2, EB3 = the comparisons of F2 on the 3 label-budget backbones, on each external set
-    (EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt: one family per set, not per budget). Deviation 2: the comparisons
+    (EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt: one family per set, not per budget). Amendment 2: the comparisons
     of F2 are 5 at each of the 3 budgets, so each family holds 45."""
     rows = {}
     for line in AMENDMENT.splitlines():
@@ -176,7 +190,7 @@ def test_external_label_budget_families_are_the_ones_of_the_amendment():
         assert "the 9 comparisons of F2" in comparisons and phrase in comparisons and "label-budget" in name
         assert stats.family_id(data, regime="budget") == fam and stats.EXTERNAL_METRIC[data] == metric
         assert stats.family_pairs(fam) is BUDGET_FAMILY and stats.family_regime(fam) == "budget"
-        name2, comparisons2, budgets, backbones, size = deviation_2_row(fam)   # the row of Deviation 2: the size
+        name2, comparisons2, budgets, backbones, size = amendment_2_row(fam)   # the row of Amendment 2: the size
         assert name2 == name and phrase in comparisons2
         assert "the 15 comparisons of F2 (5 at each budget)" in comparisons2
         assert stats.family_size(fam) == int(size) == 45 == len(BUDGET_FAMILY) * int(backbones)
@@ -188,7 +202,7 @@ def test_external_label_budget_families_are_the_ones_of_the_amendment():
     for fam in ids:
         assert re.search(rf"\b{fam}\b", AMENDMENT), fam
         assert stats.family_size(fam) == 45 and stats.family_regime(fam) == "budget"
-        assert fam in DEVIATION_2 or fam in ("EB1", "EB3")                # the sensitivity families are named there
+        assert fam in AMENDMENT_2 or fam in ("EB1", "EB3")                # the sensitivity families are named there
     assert stats.family_regime("F2") == "budget" and stats.family_regime("F1") == stats.family_regime("E1-em") == "full"
     assert stats.EXTERNAL_REGIMES["budget"]["size"] == 45 and stats.EXTERNAL_REGIMES["full"]["size"] == 32
     assert stats.REFERENCES == ["baseline", "random_b10", "random_b25", "random_b50", "sup_b10", "sup_b25", "sup_b50"]
@@ -222,8 +236,12 @@ def test_the_pre_registered_text_is_unchanged():
     assert PLAN.startswith(tagged)
     appended = re.findall(r"^## .*$", PLAN[len(tagged):], re.M)
     assert "## Amendment 1 (2026-12-01, before any real experiment was run)" in appended
+    assert "## Amendment 2 (2026-12-01, before any real experiment was run)" in appended
     assert set(appended) <= {"## Amendment 1 (2026-12-01, before any real experiment was run)",
+                             "## Amendment 2 (2026-12-01, before any real experiment was run)",
                              "## 10. Deviations from the plan tagged `analysis-plan-v2`"}, appended
+    # what main held before Amendment 2 (sections 1 to 10 and Amendment 1) is unchanged too: Amendment 2 is appended
+    assert PLAN.index("## Amendment 2") > PLAN.index("### A1.8") > PLAN.index("## Amendment 1") > PLAN.index("## 10. Deviations")
 
 
 # ---------------------------------------------------------------- paired bootstrap

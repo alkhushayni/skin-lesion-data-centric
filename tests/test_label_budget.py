@@ -1,4 +1,4 @@
-"""The label-budget arm (ANALYSIS_PLAN.md, Deviation 2): three budgets, labelled subsets of whole lesions from
+"""The label-budget arm (ANALYSIS_PLAN.md, Amendment 2): three budgets, labelled subsets of whole lesions from
 the training fold only, active learning that ends with as many labels as random sampling, FixMatch with
 distribution alignment, and the budget in the names of the result files."""
 import json
@@ -17,7 +17,7 @@ from config import (AL_STRATEGIES, BUDGET_STRATEGIES, CLASSES, Config, DEFAULT_B
                     DEFAULT_BUDGET_STRATEGIES, DEFAULT_LABEL_BUDGETS, FULL_STRATEGIES, STRATEGIES, budget_tag,
                     parse_run_name, run_name)
 from data import BUDGET_PARTS, check_no_leakage, fold_splits, make_folds, subset_key
-from fixmatch import PredictionAverage, align_distribution, train_fixmatch
+from fixmatch import DistributionAlignment, PredictionAverage, align_distribution, train_fixmatch
 from losses import class_priors
 from run_experiments import planned_runs
 
@@ -254,6 +254,87 @@ def test_distribution_alignment_by_hand():
     assert same.numpy() == pytest.approx(p.numpy(), abs=1e-5)             # model prior = target: nothing moves
     assert align_distribution(p, torch.tensor([0.6, 0.2, 0.2]), torch.tensor([0.1, 0.1, 0.8])).sum(1).numpy() \
         == pytest.approx([1, 1])
+
+
+def test_distribution_alignment_by_hand_with_a_128_batch_average_and_the_labelled_marginal():
+    """ReMixMatch (Berthelot et al., ICLR 2020, section 3.1.2; github.com/google-research/remixmatch):
+    q~ = Normalize(q x p(y) / p~(y)), p~(y) = mean prediction on unlabelled images over the last 128 batches
+    (starting uniform, the current batch excluded), p(y) = class marginal of the labelled set."""
+    labels = np.array([0, 1, 1, 1])                           # the labelled set: one image of class 0, three of class 1
+    target = class_priors(labels, 2)
+    assert target == pytest.approx([0.25, 0.75])              # its class marginal, not uniform
+    da = DistributionAlignment(target, window=Config().fixmatch_da_window, device="cpu")
+    assert len(da.average.buffer) == 128 and da.target.numpy() == pytest.approx([0.25, 0.75])
+
+    # batch 1: no earlier batch, p~(y) is still uniform (0.5, 0.5):
+    #   (0.6, 0.4) x (0.25, 0.75) / (0.5, 0.5) = (0.30, 0.60)  ->  (1/3, 2/3)
+    #   (1.0, 0.0) x (0.25, 0.75) / (0.5, 0.5) = (0.50, 0.00)  ->  (1, 0)
+    first = torch.tensor([[0.6, 0.4], [1.0, 0.0]])
+    assert da(first).numpy() == pytest.approx(np.array([[1 / 3, 2 / 3], [1.0, 0.0]]), abs=1e-5)
+    # only afterwards does batch 1 (mean (0.8, 0.2)) enter the average: 127 uniform rows and one row (0.8, 0.2)
+    assert da.average.value().numpy() == pytest.approx([(127 * 0.5 + 0.8) / 128, (127 * 0.5 + 0.2) / 128])
+
+    # 63 more batches in which the model predicts class 0 for every unlabelled image: p~(y) is then
+    #   (64 x (0.5, 0.5) + (0.8, 0.2) + 63 x (1, 0)) / 128 = (95.8, 32.2) / 128
+    for _ in range(63):
+        da(torch.tensor([[1.0, 0.0], [1.0, 0.0]]))
+    model = np.array([95.8, 32.2]) / 128
+    assert da.average.value().numpy() == pytest.approx(model, abs=1e-6)
+    # batch 65, aligned with that average (its own predictions are not in it):
+    #   q = (0.6, 0.4): (0.6 x 0.25 / 0.7484, 0.4 x 0.75 / 0.2516) = (0.2004, 1.1925) -> (0.1439, 0.8561)
+    #   q = (0.1, 0.9): (0.1 x 0.25 / 0.7484, 0.9 x 0.75 / 0.2516) = (0.0334, 2.6832) -> (0.0123, 0.9877)
+    q = np.array([[0.6, 0.4], [0.1, 0.9]])
+    by_hand = q * target / model
+    by_hand /= by_hand.sum(1, keepdims=True)
+    assert by_hand == pytest.approx(np.array([[0.1439, 0.8561], [0.0123, 0.9877]]), abs=1e-4)
+    aligned = da(torch.tensor(q, dtype=torch.float32))
+    assert aligned.numpy() == pytest.approx(by_hand, abs=1e-5) and aligned.sum(1).numpy() == pytest.approx([1, 1])
+    # FixMatch then thresholds the aligned probabilities: the second image passes 0.95 as class 1; unaligned
+    # (0.9) it would not, and the first image changes its class from 0 to 1 without passing the threshold
+    conf, label = aligned.max(1)
+    assert label.tolist() == [1, 1] and (conf >= Config().fixmatch_threshold).tolist() == [False, True]
+    assert q.max(1).tolist() == [0.6, 0.9] and q.argmax(1).tolist() == [0, 1]
+
+    # after 128 more batches nothing of the start is left: the average is that of the last 128 batches only
+    for _ in range(128):
+        da(torch.tensor([[0.2, 0.8]]))
+    assert da.average.value().numpy() == pytest.approx([0.2, 0.8], abs=1e-6)
+    # a uniform target would give another result: the target is the labelled marginal
+    uniform = DistributionAlignment([0.5, 0.5], window=128, device="cpu")
+    assert uniform(first).numpy() == pytest.approx(first.numpy(), abs=1e-5)       # uniform / uniform: unchanged
+    assert not np.allclose(first.numpy(), DistributionAlignment(target, 128, "cpu")(first).numpy(), atol=0.05)
+
+
+def test_training_loop_thresholds_the_aligned_probabilities(tiny, monkeypatch):
+    """train_fixmatch passes every batch of weak-view predictions through one DistributionAlignment made from
+    the target prior it was given and the window of the configuration; without a target prior, none."""
+    images, meta, cfg, folds, splits = tiny
+    cfg.fixmatch_epochs = 1
+    ctx = S.FoldContext(images, meta, splits, cfg, 0, "cnn", False, cfg.out_dir)
+    L, U = splits[subset_key(0.5, "labelled")], splits[subset_key(0.5, "unlabelled")]
+    made, seen = [], []
+
+    class Spy(DistributionAlignment):
+        def __init__(self, target_prior, window, device):
+            super().__init__(target_prior, window, device)
+            made.append((np.asarray(target_prior), window))
+
+        def __call__(self, probs):
+            seen.append((probs.clone(), self.average.value().clone()))
+            return super().__call__(probs)
+    monkeypatch.setattr(fixmatch, "DistributionAlignment", Spy)
+    prior = class_priors(ctx.y[L], C)
+    _, hist, _ = train_fixmatch(ctx.new_model(), ctx.train_set(L), images, U, ctx.val_ds, cfg, target_prior=prior)
+    steps = int(np.ceil(len(L) / cfg.batch_size))             # one unlabelled batch per labelled batch
+    assert len(made) == 1 and made[0][0] == pytest.approx(prior) and made[0][1] == cfg.fixmatch_da_window == 128
+    assert len(seen) == steps and steps > 1
+    for probs, _ in seen:                                     # the unaligned softmax of the weak views, mu x batch size
+        assert probs.shape == (cfg.batch_size * cfg.fixmatch_mu, C) and probs.sum(1).numpy() == pytest.approx(np.ones(len(probs)), abs=1e-5)
+    assert seen[0][1].numpy() == pytest.approx(np.full(C, 1 / C))            # the first batch: uniform average
+    assert seen[1][1].numpy() == pytest.approx(((127 / C) + seen[0][0].mean(0).numpy()) / 128, abs=1e-6)
+    del made[:], seen[:]
+    train_fixmatch(ctx.new_model(), ctx.train_set(L), images, U, ctx.val_ds, cfg, target_prior=None)
+    assert made == [] and seen == []                          # plain fixmatch: no alignment
 
 
 def test_prediction_average_is_the_mean_of_the_last_batches():

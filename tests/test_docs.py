@@ -91,14 +91,16 @@ def test_analysis_plan_names_the_same_backbones_and_conditions():
     plan = read("ANALYSIS_PLAN.md")
     for name in DEFAULT_MODELS + DEFAULT_FULL_STRATEGIES + DEFAULT_BUDGET_STRATEGIES + EXTRA_BUDGET_STRATEGIES:
         assert f"`{name}`" in plan, name
-    deviation_2 = plan.split("### Deviation 2")[1].split("\n---\n")[0]   # the label budgets entered as a listed deviation
+    amendment_2 = plan.split("## Amendment 2")[1]            # the label budgets entered as an amendment
     for name in DEFAULT_BUDGET_STRATEGIES + EXTRA_BUDGET_STRATEGIES:
-        assert f"`{name}`" in deviation_2, name
+        assert f"`{name}`" in amendment_2, name
     cfg = Config()
     for phrase in (budgets_text(cfg.label_budget), f"in {cfg.al_rounds} query rounds of equal size",
                    f"not from less than {100 * cfg.al_min_initial_fraction:g} % of the training fold",
                    f"over the last {cfg.fixmatch_da_window} batches", f"threshold {cfg.fixmatch_threshold:g}, mu = {cfg.fixmatch_mu}"):
-        assert phrase in " ".join(deviation_2.split()), phrase
+        assert phrase in " ".join(amendment_2.split()), phrase
+    readme = read("README.md")
+    assert "Amendment 2" in readme and "Deviation 2" not in readme and "Deviation 2" not in plan
     sd, deviation = SDConfig(), plan.split("## 10. Deviations")[1]       # diffusion_sd entered as a listed deviation
     for phrase in ("`diffusion_sd`", sd.base_model, f"rank {sd.lora_rank}", f"{sd.resolution} px", f"{sd.train_steps} steps",
                    f"batch {sd.train_batch_size}", f"({sd.sample_steps} steps), guidance {sd.guidance_scale:.1f}",
