@@ -1,0 +1,4 @@
+dataset,site,adjustment,bootstrap,family,comparisons,significant,significant_gain,significant_loss,mcnemar_holm_significant
+ph2,all,raw,image,ext_full,20,8,0,8,3
+ph2,all,raw,image,ext_budget,14,0,0,0,0
+ph2,all,raw,image,both,34,8,0,8,3
