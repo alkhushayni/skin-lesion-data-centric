@@ -5,7 +5,9 @@ statistically tested benchmark with external validation". It reproduces every nu
 
 This is **protocol v2**. What is run, what is compared with what, and when a difference counts was fixed in
 [ANALYSIS_PLAN.md](ANALYSIS_PLAN.md) (git tag `analysis-plan-v2`) before the code below was written. The defaults of
-`config.py` are the protocol; `kaggle_run.py` and the shell scripts pass no protocol value.
+`config.py` are the protocol; `kaggle_run.py` and the shell scripts pass no protocol value. Amendment 1 of the plan
+(2026-12-01, before any real experiment was run) adds Derm7pt, the prior-shift analysis and the per-site analysis of the
+external sets; it changes nothing above it.
 
 ## 1. Setup
 
@@ -19,8 +21,9 @@ Data (put each in its own folder; any sub-folder layout works):
 | Dataset | Where to get it | Folder |
 |---|---|---|
 | HAM10000 | https://doi.org/10.7910/DVN/DBW86T (or Kaggle "skin-cancer-mnist-ham10000") | `data/HAM10000/` with `HAM10000_metadata.csv` + images |
-| ISIC 2019 (external) | https://challenge.isic-archive.com/data/ → 2019 training images + ground truth (+ `ISIC_2019_Training_Metadata.csv`, used for lesion-clustered bootstrap) | `data/ISIC2019/` with `ISIC_2019_Training_GroundTruth.csv` + `ISIC_2019_Training_Input/` |
+| ISIC 2019 (external) | https://challenge.isic-archive.com/data/ → 2019 training images + ground truth + `ISIC_2019_Training_Metadata.csv` (its `lesion_id` gives the bootstrap cluster and, with the image name, the site BCN / MSK) | `data/ISIC2019/` with `ISIC_2019_Training_GroundTruth.csv` + `ISIC_2019_Training_Metadata.csv` + `ISIC_2019_Training_Input/` |
 | PH2 (external) | https://www.fc.up.pt/addi/ph2%20database.html | `data/PH2/` with `PH2_dataset.txt` + `PH2 Dataset images/` |
+| Derm7pt (external, Amendment 1) | https://derm.cs.sfu.ca (request form); a copy with the `release_v0` layout is on Kaggle as `menakamohanakumar/derm7pt` (third-party upload, licence not stated) | `data/Derm7pt/` with `release_v0/meta/meta.csv` + `release_v0/images/`; pass it as the environment variable `DERM7PT_DIR` |
 
 Weights: EfficientNet-B0 and ConvNeXt-Tiny (torchvision) and DINOv2 ViT-B/14 (timm, from the Hugging Face hub) are
 downloaded on first use. PanDerm is not: download `panderm_bb_data6_checkpoint-499.pth` (PanDerm_Base) from the table in
@@ -42,6 +45,7 @@ python scripts/select_lr.py --data-dir data/HAM10000
 python diffusion_sd.py --data-dir data/HAM10000
 
 # 2) main experiments (resumable: re-running skips finished runs); reads results/lr_selection.json
+export DERM7PT_DIR=data/Derm7pt                           # third external set, also for step 3 (unset = not evaluated)
 python run_experiments.py --data-dir data/HAM10000 --isic2019-dir data/ISIC2019 --ph2-dir data/PH2 --out-dir results/main
 
 # 3) baseline with the 3 extra training seeds (seed-noise floor of the decision rule)
@@ -52,6 +56,7 @@ bash run_sensitivity.sh data/HAM10000
 
 # 5) tables, statistics, figures (300 dpi), values.json and Supplementary_Material.docx
 python analyze.py --results results/main --cache-dir cache --seed-noise results/seed_noise --sensitivity results/sens
+python supplement.py --results results/main               # optional: the supplement again, from the files of step 5
 
 # 6) fill the manuscript (and cover letter): writes *_FILLED.docx next to them
 python fill_documents.py --values results/main/analysis/values.json \
@@ -62,6 +67,19 @@ python fill_documents.py --values results/main/analysis/values.json \
 all with the same `--out-dir`, after the image cache exists. Each process writes its own
 `config_<hostname>_<pid>_<timestamp>.json` (git commit, models, budget models, strategies, folds, every setting, the selected
 hyper-parameters); `analyze.py` reads all of them and reports any protocol setting that differs between processes.
+
+**What step 5 writes** (`results/main/analysis/`): every table of the manuscript and the supplement is one of these files.
+
+| File | Content |
+|---|---|
+| `comparisons_internal.csv` | families F1 and F2: Δ macro-F1 on the pooled out-of-fold predictions, 95 % CI, bootstrap p and exact McNemar p (raw and Holm), `bootstrap_unit`, seed-noise `floor`, `meaningful` |
+| `comparisons_external.csv` | families E1 (ISIC 2019), E2 (PH2), E3 (Derm7pt) on the 5-fold-ensemble mean probabilities, and for the multi-class sets the same comparisons per site (`E1-BCN`, `E1-MSK`) and after EM prior adaptation (`-em`); same columns |
+| `external_prior_shift.csv`, `external_priors.csv` | macro-F1 of every condition on ISIC 2019 (all, BCN, MSK) and Derm7pt with the probabilities as predicted, EM-adapted and with oracle priors; the source, estimated and true priors |
+| `external_sets.csv` | images per external set, site and class; bootstrap clusters; images with a `lesion_id` |
+| `seed_noise.csv` | the baseline statistic of each extra seed and the floor, per backbone and analysis |
+| `process_configs.csv` | every process record, one block per process (Supplementary Table S6) |
+| `per_run_metrics.csv`, `summary.csv`, `per_class_f1.csv`, `external_metrics.csv`, `sensitivity.csv`, `hyperparameter_selection.csv` | descriptive tables |
+| `values.json`, `fig_*.png`, `Supplementary_Material.docx` | numbers and sentences for `fill_documents.py`, figures, the supplement (built by `supplement.py` from the files above only) |
 
 **Size of protocol v2:** selection 4 backbones x 7 trainings on fold 0; full-label 4 backbones x 9 conditions x 5 folds
 (`posthoc_la` trains nothing, `crt` trains one layer for 10 epochs); label-budget 3 backbones x 10 conditions x 5 folds;
@@ -88,8 +106,9 @@ fold reports "ready"), `--stage full`, `--stage budget`, `--stage seeds` (see th
 | Label budgets | 50 % of the training fold labelled (whole lesions, drawn per class) for the semi-supervised conditions; active learning from 20 % to 50 % in 5 % steps (6 rounds) |
 | Label-budget conditions (EfficientNet-B0, DINOv2 ViT-B/14, PanDerm) | `sup50` supervised 50 %; `selftrain` self-training (θ = 0.90, ≤ 5 iterations of 10 epochs); `st_cwl` self-training + CWL; `fixmatch` FixMatch (τ = 0.95, μ = 2, λ = 1, ≤ 50 epochs); `random` sampling and AL `al_lc` least confidence, `al_entropy` entropy, `al_bald` BALD (10 MC-dropout samples), `al_coreset` core-set k-centre, `al_cwl` least confidence + CWL; 10 epochs per round |
 | External tests | ISIC 2019 non-HAM images (7 HAM classes, SCC/UNK excluded); PH2 melanoma vs nevus; never used for training, selection or tuning |
+| External tests, Amendment 1 | Derm7pt (third set, E3): diagnoses mapped to a HAM class only where the mapping is not in doubt (BCC → `bcc`; the 7 nevus types → `nv`; melanoma incl. in situ → `mel`; dermatofibroma → `df`; vascular lesion → `vasc`; seborrheic keratosis → `bkl`; melanoma metastasis, lentigo, melanosis and miscellaneous dropped; no `akiec`), macro-F1 over the classes a set holds. ISIC 2019 site (BCN / MSK) from the `lesion_id` prefix, else from the image name. Prior shift for ISIC 2019 and Derm7pt: macro-F1 as predicted, after EM prior adaptation on the unlabelled external images (Saerens et al. 2002; source prior = mean out-of-fold probability of the condition) and with oracle priors; paired comparisons as predicted and EM-adapted; all of it also per site. These added families are sensitivity analyses and are not counted as further gains or losses |
 | Metrics | primary: macro-F1 on pooled out-of-fold predictions; secondary: accuracy, balanced accuracy, MCC, macro AUC, per-class F1, melanoma AUC / sensitivity at 80 % specificity / specificity at 90 % sensitivity, ECE, Brier |
-| Statistics | paired bootstrap (2000 resamples, clustered by lesion) for Δ macro-F1: 95 % CI and two-sided p; exact McNemar as secondary; Holm within four fixed families: F1 full-label, each of the 8 conditions vs `baseline` (4 backbones, 32 comparisons); F2 label-budget vs the equal-budget reference (`selftrain`, `st_cwl`, `fixmatch` vs `sup50`; the four AL criteria vs `random`; `al_cwl` vs `al_lc`; `st_cwl` vs `selftrain`; 3 backbones, 27); E1 ISIC 2019 (the 8 comparisons of F1, Δ macro-F1, ensemble of the 5 fold models; 32); E2 PH2 (the same, Δ melanoma AUC; 32) |
+| Statistics (`stats.py`) | paired bootstrap (2000 resamples, clustered by lesion wherever a `lesion_id` exists, by image otherwise; the column `bootstrap_unit` says which) for Δ macro-F1: 95 % CI and two-sided p; exact McNemar as secondary; Holm within four fixed families: F1 full-label, each of the 8 conditions vs `baseline` (4 backbones, 32 comparisons); F2 label-budget vs the equal-budget reference (`selftrain`, `st_cwl`, `fixmatch` vs `sup50`; the four AL criteria vs `random`; `al_cwl` vs `al_lc`; `st_cwl` vs `selftrain`; 3 backbones, 27); E1 ISIC 2019 (the 8 comparisons of F1, Δ macro-F1, ensemble of the 5 fold models; 32); E2 PH2 (the same, Δ melanoma AUC; 32) |
 | Seed-noise floor and decision rule | per backbone, the baseline is retrained with 3 extra training seeds on all 5 folds (same splits); floor = 2 × SD of its pooled macro-F1 (E1, E2: of the statistic on that external set). A gain (or loss) counts only if the Holm-adjusted bootstrap p < 0.05 AND \|Δ\| exceeds the floor; without the seed runs nothing counts |
 | Sensitivity (descriptive) | EfficientNet-B0: self-training threshold 0.80 / 0.95; synthetic top-up 1000 / 2500 per class |
 | Not part of protocol v2 (code kept) | backbones `cnn`, `resnet50`, `inceptionv3`, `mobilenetv2`, `vit_b16`; conditions `dcgan`, `balanced_softmax` (the same loss as `logit_adjusted_loss` at τ = 1) and `diffusion` (class-conditional DDPM 128 px trained from scratch, 40,000 steps, DDIM 50 steps, classifier-free guidance 2; replaced by `diffusion_sd`, ANALYSIS_PLAN.md section 10) |
@@ -160,18 +179,23 @@ check; cRT leaves the backbone unchanged; the dropout before every head; the Pan
 file per process; Holm, the seed-noise floor and the decision rule; for `diffusion_sd` (on a tiny random pipeline with the
 classes of the real one): the LoRA trainer receives and opens training-fold images only, sampling skips images that are
 stored, synthetic images enter the training set only, training continues from its checkpoint with the same result, the
-memorisation checks find copied images.
+memorisation checks find copied images; the Holm families against the text of
+ANALYSIS_PLAN.md and the pre-registered text against its tag; the clustered bootstrap (wider intervals than by image on
+clustered data); EM prior adaptation (recovers known priors); lesion_id, site and the Derm7pt mapping of `external.py`;
+Supplementary Table S6 from all process records. The smoke test ends with `tests/check_smoke_outputs.py`, which checks
+the families, sites, floors and tables of the analysis files.
 
 ## 5. Files
 
-`config.py` settings (protocol v2 defaults) · `data.py` data, folds, augmentation, leakage check · `external.py` ISIC 2019 /
-PH2 · `models.py` architectures · `losses.py` class statistics and losses · `train.py` training, MC dropout, features ·
+`config.py` settings (protocol v2 defaults) · `data.py` data, folds, augmentation, leakage check · `external.py` ISIC 2019
+(lesion_id, site) / PH2 / Derm7pt · `models.py` architectures · `losses.py` class statistics and losses · `train.py` training, MC dropout, features ·
 `diffusion_sd.py` Stable Diffusion + LoRA (settings in `SDConfig`) · `diffusion.py` DDPM from scratch (not in v2) ·
 `gan.py` DCGAN (not in v2) · `quality.py` FID/KID, nearest-neighbour SSIM/LPIPS · `fixmatch.py` FixMatch ·
 `strategies.py` all conditions · `runinfo.py` per-process configuration records, selected hyper-parameters ·
 `run_experiments.py` runner · `scripts/select_lr.py` hyper-parameter selection · `scripts/check_gpu_memory.py` GPU memory
-check · `run_seed_noise.sh` extra seeds · `run_sensitivity.sh` sensitivity · `analyze.py` tables/stats/figures ·
-`supplement.py` supplementary file · `fill_documents.py` fills the Word files · `kaggle_run.py` Kaggle launcher.
+check · `run_seed_noise.sh` extra seeds · `run_sensitivity.sh` sensitivity · `stats.py` paired comparisons, bootstrap, Holm,
+decision rule, prior shift · `analyze.py` tables/figures from the saved predictions ·
+`supplement.py` supplementary file from the analysis files · `fill_documents.py` fills the Word files · `kaggle_run.py` Kaggle launcher.
 
 ## 6. Licence
 
