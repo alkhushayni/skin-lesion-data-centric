@@ -25,6 +25,8 @@ Data (put each in its own folder; any sub-folder layout works):
 Weights: EfficientNet-B0 and ConvNeXt-Tiny (torchvision) and DINOv2 ViT-B/14 (timm, from the Hugging Face hub) are
 downloaded on first use. PanDerm is not: download `panderm_bb_data6_checkpoint-499.pth` (PanDerm_Base) from the table in
 https://github.com/SiyuanYan1/PanDerm and put it in `weights/` (or pass `--set panderm_checkpoint=<path>`); see 3.1.
+Stable Diffusion 1.5 (condition `diffusion_sd`, see 3.2) is downloaded from the Hugging Face hub on first use (about 2 GB
+of half-precision files). No model weights are part of this repository.
 
 ## 2. Run
 
@@ -34,6 +36,10 @@ python scripts/check_gpu_memory.py
 
 # 1) hyper-parameter selection on fold 0, validation macro-F1 only -> results/lr_selection.json
 python scripts/select_lr.py --data-dir data/HAM10000
+
+# 1b) optional: LoRA and synthetic images of diffusion_sd for all folds, ahead of step 2 (resumable; step 2 does
+#     this itself for a fold whose images are missing)
+python diffusion_sd.py --data-dir data/HAM10000
 
 # 2) main experiments (resumable: re-running skips finished runs); reads results/lr_selection.json
 python run_experiments.py --data-dir data/HAM10000 --isic2019-dir data/ISIC2019 --ph2-dir data/PH2 --out-dir results/main
@@ -59,12 +65,14 @@ hyper-parameters); `analyze.py` reads all of them and reports any protocol setti
 
 **Size of protocol v2:** selection 4 backbones x 7 trainings on fold 0; full-label 4 backbones x 9 conditions x 5 folds
 (`posthoc_la` trains nothing, `crt` trains one layer for 10 epochs); label-budget 3 backbones x 10 conditions x 5 folds;
-seed noise 4 backbones x 3 seeds x 5 folds (baseline only); one diffusion model per fold. The time this takes has not been
-measured for protocol v2: `python kaggle_run.py --stage test` prints images/s per backbone and the time per diffusion step
-on the GPU at hand.
+seed noise 4 backbones x 3 seeds x 5 folds (baseline only); for `diffusion_sd` one LoRA per fold (4,000 steps) and about
+6,750 synthetic images per fold. The time this takes has not been measured for protocol v2: `python kaggle_run.py --stage
+test` prints images/s per backbone and, for `diffusion_sd`, the LoRA training steps/s, the sampling images/s and the hours
+they imply per fold and for all 5 folds on the GPU at hand (see 3.2 for the estimate made without a GPU).
 
-**Kaggle (GPU T4 x2):** `python kaggle_run.py --stage test`, then `--stage select`, `--stage full`, `--stage budget`,
-`--stage seeds` (see the docstring; every stage is resumable with `--prev`).
+**Kaggle (GPU T4 x2):** `python kaggle_run.py --stage test`, then `--stage select`, `--stage generate` (repeat until every
+fold reports "ready"), `--stage full`, `--stage budget`, `--stage seeds` (see the docstring; every stage is resumable with
+`--prev`).
 
 ## 3. Protocol
 
@@ -75,7 +83,8 @@ on the GPU at hand.
 | Training | AdamW (weight decay 0.05 on all trained parameters), batch 16, mixed precision; linear warm-up over 1 epoch, then cosine decay to 0 at epoch 40; max 40 epochs, early stopping on validation macro-F1 (patience 8), best validation epoch kept; same initial weights for every condition of a backbone/fold |
 | Selected on validation (fold 0, validation macro-F1 only; `scripts/select_lr.py`) | per backbone: learning rate in {1e-4, 3e-5, 1e-5} with the baseline; then focal γ in {1, 2} and LDAM largest margin in {0.3, 0.5} at the selected learning rate; ties go to the smaller value; the test fold is not predicted |
 | Class statistics | every prior, class weight, margin and sampling weight comes from the training images of the fold only |
-| Full-label conditions (4 backbones) | `baseline`; `cwl` class-weighted loss, w = N / (C n); `focal` (γ selected); `oversample` class-balanced sampling; `diffusion` class-conditional diffusion (DDPM 128 px, 40,000 steps, DDIM 50 steps, classifier-free guidance 2.0), top-up to 1500 images/class; `logit_adjusted_loss` (Menon et al., τ = 1); `ldam_drw` LDAM on a normalised output layer (scale 30, margin selected) with deferred re-weighting (effective number, β = 0.9999) from 60 % of the epochs, i.e. epoch 25, where the patience count also starts; `crt` frozen features of the trained baseline, output layer re-initialised and trained 10 epochs with class-balanced sampling (AdamW, lr 1e-3, network in inference mode); `posthoc_la` logit adjustment (τ = 1) of the saved baseline probabilities, no training |
+| Full-label conditions (4 backbones) | `baseline`; `cwl` class-weighted loss, w = N / (C n); `focal` (γ selected); `oversample` class-balanced sampling; `diffusion_sd` synthetic minority images from Stable Diffusion 1.5 with a LoRA trained on the training fold (LoRA rank 16, 512 px, 4,000 steps, LoRA batch 4, all 7 classes jointly, prompt "a dermoscopic image of <class name>"; DPM-Solver++ 25 steps, guidance 3; images resized to 224 px), top-up to 1500 images/class, see 3.2; `logit_adjusted_loss` (Menon et al., τ = 1); `ldam_drw` LDAM on a normalised output layer (scale 30, margin selected) with deferred re-weighting (effective number, β = 0.9999) from 60 % of the epochs, i.e. epoch 25, where the patience count also starts; `crt` frozen features of the trained baseline, output layer re-initialised and trained 10 epochs with class-balanced sampling (AdamW, lr 1e-3, network in inference mode); `posthoc_la` logit adjustment (τ = 1) of the saved baseline probabilities, no training |
+| Synthetic-image checks (descriptive) | per fold and class, generated images against the training-fold images of the same class: FID and KID (Inception, 2048 features); memorisation: nearest-neighbour SSIM and nearest-neighbour LPIPS (AlexNet), and the share of generated images with nearest-neighbour SSIM > 0.9; written to `<cache-dir>/diffusion_sd_fold<k>/quality.json` |
 | Label budgets | 50 % of the training fold labelled (whole lesions, drawn per class) for the semi-supervised conditions; active learning from 20 % to 50 % in 5 % steps (6 rounds) |
 | Label-budget conditions (EfficientNet-B0, DINOv2 ViT-B/14, PanDerm) | `sup50` supervised 50 %; `selftrain` self-training (θ = 0.90, ≤ 5 iterations of 10 epochs); `st_cwl` self-training + CWL; `fixmatch` FixMatch (τ = 0.95, μ = 2, λ = 1, ≤ 50 epochs); `random` sampling and AL `al_lc` least confidence, `al_entropy` entropy, `al_bald` BALD (10 MC-dropout samples), `al_coreset` core-set k-centre, `al_cwl` least confidence + CWL; 10 epochs per round |
 | External tests | ISIC 2019 non-HAM images (7 HAM classes, SCC/UNK excluded); PH2 melanoma vs nevus; never used for training, selection or tuning |
@@ -83,7 +92,7 @@ on the GPU at hand.
 | Statistics | paired bootstrap (2000 resamples, clustered by lesion) for Δ macro-F1: 95 % CI and two-sided p; exact McNemar as secondary; Holm within four fixed families: F1 full-label, each of the 8 conditions vs `baseline` (4 backbones, 32 comparisons); F2 label-budget vs the equal-budget reference (`selftrain`, `st_cwl`, `fixmatch` vs `sup50`; the four AL criteria vs `random`; `al_cwl` vs `al_lc`; `st_cwl` vs `selftrain`; 3 backbones, 27); E1 ISIC 2019 (the 8 comparisons of F1, Δ macro-F1, ensemble of the 5 fold models; 32); E2 PH2 (the same, Δ melanoma AUC; 32) |
 | Seed-noise floor and decision rule | per backbone, the baseline is retrained with 3 extra training seeds on all 5 folds (same splits); floor = 2 × SD of its pooled macro-F1 (E1, E2: of the statistic on that external set). A gain (or loss) counts only if the Holm-adjusted bootstrap p < 0.05 AND \|Δ\| exceeds the floor; without the seed runs nothing counts |
 | Sensitivity (descriptive) | EfficientNet-B0: self-training threshold 0.80 / 0.95; synthetic top-up 1000 / 2500 per class |
-| Not part of protocol v2 (code kept) | backbones `cnn`, `resnet50`, `inceptionv3`, `mobilenetv2`, `vit_b16`; conditions `dcgan` and `balanced_softmax` (the same loss as `logit_adjusted_loss` at τ = 1) |
+| Not part of protocol v2 (code kept) | backbones `cnn`, `resnet50`, `inceptionv3`, `mobilenetv2`, `vit_b16`; conditions `dcgan`, `balanced_softmax` (the same loss as `logit_adjusted_loss` at τ = 1) and `diffusion` (class-conditional DDPM 128 px trained from scratch, 40,000 steps, DDIM 50 steps, classifier-free guidance 2; replaced by `diffusion_sd`, ANALYSIS_PLAN.md section 10) |
 
 ### 3.1 PanDerm
 
@@ -107,22 +116,58 @@ on the GPU at hand.
   follows the memory check only (ANALYSIS_PLAN.md section 2), is written to every `config_*.json`, and must be stated in
   the manuscript if it is used.
 
+### 3.2 Stable Diffusion + LoRA (`diffusion_sd`)
+
+- **What it does.** Per fold, `diffusion_sd.py` fine-tunes Stable Diffusion 1.5 with a LoRA (rank 16, attention layers of
+  the U-Net) on the training images of the fold, all 7 classes jointly, and then generates the images each minority class
+  lacks to reach 1500 training images. Training reads the original image files resized to 512 x 512 (the whole image, as
+  in the 224 px cache); generated images are resized to 224 px. All settings are in `SDConfig` in `diffusion_sd.py`
+  (`--sd-set key=value` changes one; the values used are written to every `config_*.json`), not in `config.py`.
+- **Choices not fixed by the analysis plan** (defaults of `SDConfig`): batches are class-balanced (`class_balanced`), so
+  the small classes are seen as often as `nv`; 10 % of the prompts are empty (needed for guidance); learning rate 1e-4
+  after 100 warm-up steps; horizontal and vertical flips; the safety checker of the pipeline is not loaded (it blanks
+  images it takes for nudity).
+- **Leakage.** One function (`training_fold_images`) chooses the images the LoRA sees and stops the run if one of them
+  is a validation or test image or shares a lesion with one; the list is saved (`lora/train_images.json`). The cache of a
+  fold carries a fingerprint of its training images and settings, and a cache made for other training images is refused
+  instead of reused. The external test sets never reach this module. Synthetic images are added to the training set only.
+  Not checkable: whether the pre-training images of Stable Diffusion 1.5 (LAION) include images of the test sets.
+- **Resumable.** `<cache-dir>/diffusion_sd_fold<k>/` holds the LoRA (`lora/`, with a checkpoint while training is
+  unfinished), the samples (`samples/<class>/`, 32 images per file) and `quality.json`. An interrupted run continues from
+  the checkpoint and generates only the missing images; with `--deadline-hours` it stops cleanly and the condition is
+  postponed to the next run. Image *j* of a class always starts from the same noise, so the images do not depend on the
+  interruptions, and the sensitivity runs (top-up 1000 / 2500) reuse the stored images.
+- **Model and licence.** `stable-diffusion-v1-5/stable-diffusion-v1-5` on the Hugging Face hub (the mirror of the removed
+  `runwayml/stable-diffusion-v1-5`), pinned to one commit; CreativeML OpenRAIL-M licence. Neither the base weights nor the
+  LoRA weights nor the samples are part of this repository (`cache/` and `*.safetensors` are ignored by git).
+- **Compute (estimated, not measured).** This code was written on a PC without a GPU; only the tiny test pipeline was
+  run. From commonly reported speeds of Stable Diffusion 1.5 on a 16 GB T4 we expect roughly 3 to 4 h for the 4,000 LoRA
+  steps and 8 to 10 h for the about 6,750 images of a fold (25 steps with guidance), i.e. about 11 to 14 T4-hours per
+  fold and 55 to 70 for the 5 folds (half of that in elapsed time on two T4s), plus the quality checks. The sensitivity
+  run with top-up 2500 needs about 6,000 more images per fold. `python kaggle_run.py --stage test` measures both speeds
+  and the peak memory and prints the hours per fold; use those numbers, not this estimate.
+
 ## 4. Tests
 
 ```bash
 python -m pytest tests            # unit tests, CPU, no downloads (a few minutes)
 bash tests/smoke.sh               # whole pipeline on synthetic images, CPU, about 45 minutes (numbers meaningless)
+bash tests/smoke_sd.sh            # diffusion_sd with a tiny random pipeline, CPU, a few minutes (images are noise)
 ```
 
 Unit tests: every loss against a hand-computed example; class priors and weights from the training fold only; the leakage
 check; cRT leaves the backbone unchanged; the dropout before every head; the PanDerm checkpoint mapping; one configuration
-file per process; Holm, the seed-noise floor and the decision rule.
+file per process; Holm, the seed-noise floor and the decision rule; for `diffusion_sd` (on a tiny random pipeline with the
+classes of the real one): the LoRA trainer receives and opens training-fold images only, sampling skips images that are
+stored, synthetic images enter the training set only, training continues from its checkpoint with the same result, the
+memorisation checks find copied images.
 
 ## 5. Files
 
 `config.py` settings (protocol v2 defaults) · `data.py` data, folds, augmentation, leakage check · `external.py` ISIC 2019 /
 PH2 · `models.py` architectures · `losses.py` class statistics and losses · `train.py` training, MC dropout, features ·
-`diffusion.py` diffusion model · `gan.py` DCGAN (not in v2) · `quality.py` FID/KID/SSIM · `fixmatch.py` FixMatch ·
+`diffusion_sd.py` Stable Diffusion + LoRA (settings in `SDConfig`) · `diffusion.py` DDPM from scratch (not in v2) ·
+`gan.py` DCGAN (not in v2) · `quality.py` FID/KID, nearest-neighbour SSIM/LPIPS · `fixmatch.py` FixMatch ·
 `strategies.py` all conditions · `runinfo.py` per-process configuration records, selected hyper-parameters ·
 `run_experiments.py` runner · `scripts/select_lr.py` hyper-parameter selection · `scripts/check_gpu_memory.py` GPU memory
 check · `run_seed_noise.sh` extra seeds · `run_sensitivity.sh` sensitivity · `analyze.py` tables/stats/figures ·

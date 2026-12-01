@@ -6,7 +6,8 @@ is computed from the labels of the training images of the fold (ctx.s["train"]) 
   cwl                  class-weighted cross-entropy, w_c = N / (C n_c)
   focal                focal loss (gamma selected on validation, fold 0)
   oversample           random oversampling (class-balanced sampling with replacement)
-  diffusion            + synthetic minority images from one class-conditional diffusion model per fold
+  diffusion_sd         + synthetic minority images from Stable Diffusion 1.5 with a LoRA trained on the training
+                       fold (diffusion_sd.py); the synthetic images enter the training set only
   logit_adjusted_loss  logit-adjusted cross-entropy (Menon et al. 2021), tau = 1
   ldam_drw             LDAM loss on a normalised output layer + deferred re-weighting from 60 % of max_epochs
   crt                  classifier re-training: frozen features of the trained baseline, new output layer,
@@ -14,6 +15,8 @@ is computed from the labels of the training images of the fold (ctx.s["train"]) 
   posthoc_la           post-hoc logit adjustment of the saved baseline probabilities (no training)
  kept in the code, not part of protocol v2:
   dcgan                + synthetic minority images from one DCGAN per minority class
+  diffusion            + synthetic minority images from one class-conditional DDPM per fold, trained from
+                       scratch (diffusion.py); replaced by diffusion_sd
   balanced_softmax     balanced softmax (Ren et al. 2020); the same loss as logit_adjusted_loss with tau = 1
 Label-budget regime (50 % of the training fold labelled):
   sup50       supervised on the 50 % labelled subset                     (reference for selftrain, st_cwl, fixmatch)
@@ -38,6 +41,7 @@ from models import build_model, use_normed_head, freeze_all_but_head, reset_head
 from train import train_model, predict, predict_mc_dropout, extract_features, balanced_sampler
 
 C = len(CLASSES)
+SYNTH_STRATEGIES = ("dcgan", "diffusion", "diffusion_sd")   # training fold + synthetic minority images
 LOSS_KIND = {"focal": "focal", "logit_adjusted_loss": "logit_adjusted", "balanced_softmax": "balanced_softmax",
              "ldam_drw": "ldam_drw"}
 
@@ -117,8 +121,8 @@ def fit_full(ctx, tag, kind, synth=None):
         kw["criterion"] = Criterion(LOSS_KIND[kind], y, C, cfg, cfg.device, cfg.max_epochs)
         extras.update(kw["criterion"].info)
     ex_x = ex_y = None
-    if kind in ("dcgan", "diffusion"):
-        ex_x, ex_y, report = synth
+    if kind in SYNTH_STRATEGIES:                          # synthetic images are added to the training set only:
+        ex_x, ex_y, report = synth                        # ctx.val_ds and ctx.test_ds never receive them
         extras["synthetic_per_class"] = {CLASSES[c]: int((ex_y == c).sum()) for c in range(C)}
         extras["generator_seconds_fold"] = sum(v.get("train_seconds", 0) + v.get("sample_seconds", 0)
                                                for v in report.values())

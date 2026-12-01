@@ -20,6 +20,7 @@ import torch
 
 from config import Config, MODELS, STRATEGIES, FULL_STRATEGIES, AL_STRATEGIES, REQUIRES, SELECTED_HPARAMS
 from data import load_metadata, build_cache, make_folds, fold_splits, save_splits
+from diffusion_sd import GenerationIncomplete, diffusion_sd_augmentation_for_fold, sd_config_from
 from models import require_weights
 from runinfo import write_process_config, load_selection, resolve_hparams
 import strategies as S
@@ -64,13 +65,16 @@ def parse():
     ap.add_argument("--folds", nargs="+", type=int, default=cfg.folds)
     ap.add_argument("--no-lr-selection", action="store_true",
                     help="use the config defaults where the selection file has no value (smoke tests, sensitivity runs)")
-    ap.add_argument("--no-quality", action="store_true", help="skip FID/KID/SSIM (smoke tests only)")
+    ap.add_argument("--no-quality", action="store_true", help="skip FID/KID/SSIM/LPIPS (smoke tests only)")
+    ap.add_argument("--sd-set", nargs="*", default=[], metavar="KEY=VALUE",
+                    help="override a field of diffusion_sd.SDConfig (the settings of the diffusion_sd condition)")
     ap.add_argument("--deadline-hours", type=float, default=0, help="do not START new runs after this many hours (0 = none)")
     ap.add_argument("--skip-cache-build", action="store_true", help="fail instead of building the image cache")
     a = ap.parse_args()
     cfg.isic2019_dir, cfg.ph2_dir, cfg.out_dir = a.isic2019_dir, a.ph2_dir, a.out_dir
     cfg.budget_models, cfg.strategies, cfg.folds = a.budget_models, a.strategies, a.folds
     a.explicit = apply_common_args(cfg, a)
+    a.sd = sd_config_from(a.sd_set)
     return cfg, a
 
 
@@ -117,7 +121,8 @@ def main():
     hparams = {m: resolve_hparams(cfg, m, selection, a.explicit, require=not a.no_lr_selection) for m in cfg.models}
     os.makedirs(cfg.out_dir, exist_ok=True)
     rec = write_process_config(cfg.out_dir, cfg, dict(pretrained=not a.no_pretrained, hparams=hparams,
-                                                      lr_selection_used=bool(selection), **environment()))
+                                                      lr_selection_used=bool(selection), sd_config=a.sd.to_dict(),
+                                                      **environment()))
     print(f"configuration of this process: {rec}")
     for m, hp in hparams.items():
         print(f"  {m}: " + ", ".join(f"{k}={hp[k]:g}" for k in SELECTED_HPARAMS))
@@ -156,12 +161,22 @@ def main():
                 tag = f"[f{k} {m} {st}]"
                 print(f"  run {tag}", flush=True)
                 t0 = time.time()
-                if st in ("dcgan", "diffusion") and st not in synth:
-                    if st == "dcgan":
-                        from gan import gan_augmentation_for_fold as gen
+                if st in S.SYNTH_STRATEGIES and st not in synth:
+                    if st == "diffusion_sd":                  # Stable Diffusion + LoRA, resumable (diffusion_sd.py)
+                        try:
+                            synth[st] = diffusion_sd_augmentation_for_fold(
+                                images, meta, splits, cfg, k, cfg.cache_dir, a.sd, compute_quality=not a.no_quality,
+                                deadline=T_START + 3600 * a.deadline_hours if a.deadline_hours else None)
+                        except GenerationIncomplete as e:
+                            print(f"  {tag} postponed: {e}", flush=True)
+                            continue
                     else:
-                        from diffusion import diffusion_augmentation_for_fold as gen
-                    synth[st] = gen(images, meta, splits["train"], cfg, k, cfg.cache_dir, compute_quality=not a.no_quality)
+                        if st == "dcgan":
+                            from gan import gan_augmentation_for_fold as gen
+                        else:
+                            from diffusion import diffusion_augmentation_for_fold as gen
+                        synth[st] = gen(images, meta, splits["train"], cfg, k, cfg.cache_dir,
+                                        compute_quality=not a.no_quality)
                     json.dump(synth[st][2], open(os.path.join(cfg.out_dir, f"{st}_report_fold{k}.json"), "w"), indent=1)
                 res = S.run(ctx, st, tag, synth.get(st))
                 test_idx, val_idx = splits["test"], splits["val"]

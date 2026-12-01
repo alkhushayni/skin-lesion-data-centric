@@ -174,3 +174,33 @@ reported in full.
 Every process writes its own configuration file (`config_<hostname>_<pid>_<timestamp>.json`) with the
 git commit, the backbones, the label-budget backbones, the conditions, the folds and all settings.
 The analysis reads all of them and reports any setting that differs between processes.
+
+## 10. Deviations from the plan tagged `analysis-plan-v2`
+
+Sections 1 to 9 are the text of the tag and are not edited. Each deviation is listed here, in its own
+commit.
+
+### Deviation 1 (2026-12-01): generator of the synthetic-image condition
+
+What changes. The condition `diffusion` of section 4.1 (a class-conditional DDPM trained from scratch)
+is replaced by `diffusion_sd`: Stable Diffusion 1.5 (Hugging Face
+`stable-diffusion-v1-5/stable-diffusion-v1-5`) with a LoRA of rank 16 trained per fold on the training
+images of that fold only, all 7 classes jointly, prompt "a dermoscopic image of <class name>", 512 px,
+4000 steps, batch 4 with class-balanced batches; sampling with DPM-Solver++ (25 steps), guidance 3.0;
+generated images resized to 224 px; every class topped up to 1500 training images, as before.
+`diffusion_sd` takes the place of `diffusion` in the families F1, E1 and E2 of section 6 (their sizes
+stay 8 conditions and 32 comparisons) and in the top-up sensitivity analysis of section 8. `diffusion`
+stays in the code and is not part of the protocol.
+
+Why. A diffusion model trained from scratch on the roughly 7,000 images of a training fold is a weak
+generator, so a missing gain would say little about synthetic augmentation. This deviation was written
+in the same pull request as the `diffusion_sd` code, before that code was run on the real data.
+
+Unchanged. Section 1 applies: the LoRA sees no validation, test or external image, and the number of
+synthetic images comes from the training fold. As for DINOv2 and PanDerm (section 2), we cannot check
+whether the pre-training images of Stable Diffusion 1.5 include images of the three test sets.
+
+Added, descriptive only (no test, no decision depends on it): per fold and class, FID and KID
+(Inception, 2048 features) of the generated images against the training-fold images of the class, the
+nearest-neighbour SSIM and LPIPS of every generated image to those training images, and the share of
+generated images with nearest-neighbour SSIM above 0.9 (memorisation check).

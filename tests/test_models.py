@@ -17,11 +17,12 @@ def test_default_lists_are_protocol_v2():
     assert cfg.models == DEFAULT_MODELS == ["efficientnet_b0", "convnext_tiny", "dinov2_vitb14", "panderm"]
     assert cfg.budget_models == DEFAULT_BUDGET_MODELS == ["efficientnet_b0", "dinov2_vitb14", "panderm"]
     assert cfg.strategies == DEFAULT_STRATEGIES
-    assert cfg.strategies[:9] == ["baseline", "cwl", "focal", "oversample", "diffusion", "logit_adjusted_loss",
+    assert cfg.strategies[:9] == ["baseline", "cwl", "focal", "oversample", "diffusion_sd", "logit_adjusted_loss",
                                   "ldam_drw", "crt", "posthoc_la"]
     for old in ("cnn", "resnet50", "inceptionv3", "mobilenetv2", "vit_b16"):      # code kept, not in the defaults
         assert old in MODELS and old not in cfg.models
     assert "dcgan" not in cfg.strategies and "balanced_softmax" not in cfg.strategies
+    assert "diffusion" not in cfg.strategies                                     # replaced by diffusion_sd, code kept
     assert MODELS[:6] == ["cnn", "resnet50", "inceptionv3", "mobilenetv2", "efficientnet_b0", "vit_b16"]
     assert set(DISPLAY_NAMES) == set(MODELS)
 

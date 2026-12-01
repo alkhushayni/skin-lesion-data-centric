@@ -10,4 +10,6 @@ results/
 smoke_tmp*
 *.pth
 *.pt
+*.safetensors
+*.ckpt
 *_FILLED.docx
