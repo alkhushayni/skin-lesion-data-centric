@@ -143,6 +143,8 @@ def load_isic2019(root, ham_ids, verbose=True):
         f"lesion_id = image name ('*_downsampled' or number < ISIC_{HAM_IMAGE_RANGE[0]:07d} -> MSK, "
         f"number > ISIC_{HAM_IMAGE_RANGE[1]:07d} -> BCN)")
     say("  images placed by each rule: " + ", ".join(f"{k}: {v}" for k, v in gt.site_rule.value_counts().items()))
+    prefixes = gt.lesion_id.dropna().astype(str).str.extract(r"^([A-Za-z0-9]+?)_")[0].fillna("(no prefix)").value_counts()
+    say("  lesion_id prefixes: " + (", ".join(f"{k}: {v}" for k, v in prefixes.items()) or "none"))
     both = s.site_by_lesion.notna() & s.site_by_name.notna()
     if both.any():
         agree = (s.site_by_lesion[both] == s.site_by_name[both]).mean()

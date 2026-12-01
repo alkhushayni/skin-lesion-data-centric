@@ -59,6 +59,7 @@ def test_isic2019_gets_lesion_id_and_site_and_prints_coverage_and_counts(tmp_pat
     assert "lesion_id: 5 of 8 non-HAM images (62.5 %)" in out and "4 lesions" in out and "7 bootstrap clusters" in out
     assert "rule 1 = prefix of lesion_id" in out and "rule 2" in out and "lesion_id prefix: 5" in out
     assert "the two rules agree on 100.0 % of the 5 images" in out and "images per site and class" in out
+    assert "lesion_id prefixes: BCN: 3, MSK4: 2" in out
     assert (m.label == m.dx.map(CLASSES.index)).all()
 
 
