@@ -640,6 +640,11 @@ def main():
         try:
             x, y, _ = diffusion_sd_augmentation_for_fold(images, meta, splits, cfg, k, cfg.cache_dir, sdcfg,
                                                          compute_quality=not a.no_quality, deadline=deadline)
+            from runinfo import code_digest
+            _write_json(os.path.join(cfg.cache_dir, f"diffusion_sd_fold{k}", "ready.json"),    # read by pipeline.py
+                        dict(fold=k, n_images=int(len(x)), synth_target_per_class=cfg.synth_target_per_class,
+                             quality=not a.no_quality, code_sha256=code_digest(),
+                             finished_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
             print(f"fold {k}: {len(x)} synthetic images ready "
                   f"({ {CLASSES[c]: int((y == c).sum()) for c in range(C) if (y == c).any()} })", flush=True)
         except GenerationIncomplete as e:

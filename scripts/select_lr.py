@@ -75,7 +75,8 @@ def main():
         print(f"  run {tag}", flush=True)
         _, hist, sec, _ = S.fit_full(ctx, tag, kind)           # trains and validates; no test prediction
         row = dict(value=value, val_macro_f1=hist["best_val_macro_f1"], best_epoch=hist["best_epoch"],
-                   epochs_run=len(hist["epoch"]), train_seconds=sec, condition=kind, settings=settings)
+                   epochs_run=len(hist["epoch"]), train_seconds=sec, condition=kind, settings=settings,
+                   code_sha256=code_digest())              # pipeline.py: is the candidate of the current code?
         json.dump(row, open(path, "w"), indent=1)
         return row
 

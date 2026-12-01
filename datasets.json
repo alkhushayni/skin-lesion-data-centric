@@ -1,0 +1,60 @@
+{
+ "_about": "The one place that names the data sets, where they come from and the folder layout the loaders expect. Read by pipeline.py (check_dataset, find_kaggle_datasets) and kaggle_run.py; README section 1 repeats it. No file of any of these data sets is part of this repository.",
+ "kaggle_input_root": "/kaggle/input",
+ "datasets": {
+  "ham10000": {
+   "name": "HAM10000",
+   "kaggle": "kmader/skin-cancer-mnist-ham10000",
+   "option": "--ham-dir",
+   "marker": "HAM10000_metadata.csv",
+   "root": "marker_dir",
+   "image_extensions": ["jpg"],
+   "min_images": 10015,
+   "layout": ["HAM10000_metadata.csv", "the 10,015 images ISIC_00xxxxx.jpg in any sub-folder (HAM10000_images_part_1/, HAM10000_images_part_2/)"],
+   "source": "https://doi.org/10.7910/DVN/DBW86T"
+  },
+  "isic2019": {
+   "name": "ISIC 2019 (training set)",
+   "kaggle": "andrewmvd/isic-2019",
+   "option": "--isic2019-dir",
+   "marker": "ISIC_2019_Training_GroundTruth.csv",
+   "also": ["ISIC_2019_Training_Metadata.csv"],
+   "root": "marker_dir",
+   "image_extensions": ["jpg", "jpeg", "png"],
+   "min_images": 25331,
+   "layout": ["ISIC_2019_Training_GroundTruth.csv", "ISIC_2019_Training_Metadata.csv (lesion_id; next to the ground truth or in a sub-folder)", "the 25,331 images in any sub-folder (ISIC_2019_Training_Input/)"],
+   "source": "https://challenge.isic-archive.com/data/"
+  },
+  "ph2": {
+   "name": "PH2",
+   "kaggle": "kliuiev/ph2databaseaddi",
+   "option": "--ph2-dir",
+   "marker": ["PH2_dataset.txt", "ph2_labels.csv", "PH2_dataset.xlsx", "PH2_dataset.xls"],
+   "root": "given",
+   "image_extensions": ["bmp"],
+   "min_images": 200,
+   "layout": ["PH2_dataset.txt (the official file; or PH2_dataset.xlsx, or ph2_labels.csv with the columns image_id,diagnosis) in any sub-folder", "the 200 dermoscopic images IMDxxx.bmp in any sub-folder (PH2 Dataset images/IMDxxx/IMDxxx_Dermoscopic_Image/)"],
+   "source": "https://www.fc.up.pt/addi/ph2%20database.html"
+  },
+  "derm7pt": {
+   "name": "Derm7pt",
+   "kaggle": "menakamohanakumar/derm7pt",
+   "option": "--derm7pt-dir",
+   "marker": "meta/meta.csv",
+   "root": "given",
+   "image_extensions": ["jpg", "jpeg", "png"],
+   "min_images": 1011,
+   "layout": ["release_v0/meta/meta.csv (columns diagnosis, derm)", "release_v0/images/<folder>/<file>.jpg (the paths of the derm column)"],
+   "source": "https://derm.cs.sfu.ca (request form); the Kaggle copy is a third-party upload, licence not stated"
+  }
+ },
+ "panderm": {
+  "name": "PanDerm_Base checkpoint",
+  "file": "panderm_bb_data6_checkpoint-499.pth",
+  "kaggle": "a PRIVATE dataset that you upload yourself, e.g. <your-username>/panderm-base-private",
+  "option": "--panderm-ckpt (or the environment variable PANDERM_CKPT)",
+  "example_path": "/kaggle/input/panderm-base-private/panderm_bb_data6_checkpoint-499.pth",
+  "source": "https://github.com/SiyuanYan1/PanDerm (table of checkpoints, PanDerm_Base)",
+  "licence": "CC-BY-NC-ND 4.0. Keep the Kaggle dataset private. The code reads the file from the path it is given: it never downloads it, never copies it, and refuses a path inside the results. Fine-tuned PanDerm weights are deleted at the end of every stage and are never packaged."
+ }
+}
