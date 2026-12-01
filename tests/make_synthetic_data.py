@@ -54,24 +54,56 @@ pd.DataFrame(rows).to_csv(os.path.join(out, "HAM10000_metadata.csv"), index=Fals
 print(f"{n} synthetic images in {out}")
 
 # ---- fake external sets (layout of the real ones) -------------------------------------------
+# ISIC 2019: two sites. BCN images have a number above the HAM10000 range and a BCN_ lesion (3 images per
+# lesion); MSK images have a number below it, half of them with an MSK4_ lesion, half named *_downsampled
+# without a lesion_id. 7 SCC images and one HAM image must be excluded by the loader.
 isic = os.path.join(os.path.dirname(out), "SYNTH_ISIC2019")
 os.makedirs(os.path.join(isic, "ISIC_2019_Training_Input"), exist_ok=True)
 cols = ["MEL", "NV", "BCC", "AK", "BKL", "DF", "VASC", "SCC", "UNK"]
 dx2col = {"mel": "MEL", "nv": "NV", "bcc": "BCC", "akiec": "AK", "bkl": "BKL", "df": "DF", "vasc": "VASC"}
-gt = []
-for j in range(70):
-    dx = list(dx2col)[j % 7] if j < 63 else None
-    img_id = f"ISIC_9{j:06d}"
-    im = Image.new("RGB", (60, 45), (200, 190, 180))
-    ci = list(per_class_lesions).index(dx) if dx else 0
-    ImageDraw.Draw(im).ellipse([15, 10, 45, 35], fill=colors.get(dx, (0, 0, 0)))
+gt, md = [], []
+for j in range(133):
+    dx = list(dx2col)[j % 7] if j < 126 else None
+    if j % 2 == 0:
+        img_id, lesion = f"ISIC_9{j:06d}", f"BCN_{j % 42:07d}"
+    elif j % 4 == 1:
+        img_id, lesion = f"ISIC_001{j:04d}", f"MSK4_{j % 42:07d}"
+    else:
+        img_id, lesion = f"ISIC_001{j:04d}_downsampled", None
+    im = Image.new("RGB", (60, 45), (200, 190, 180) if j % 2 == 0 else (170, 180, 200))
+    box = [15 + int(rng.integers(-6, 7)), 10 + int(rng.integers(-4, 5)), 45 + int(rng.integers(-6, 7)), 35 + int(rng.integers(-4, 5))]
+    ImageDraw.Draw(im).ellipse(box, fill=colors.get(dx, (0, 0, 0)))
     im.save(os.path.join(isic, "ISIC_2019_Training_Input", img_id + ".jpg"))
     row = {c: 0.0 for c in cols}
     row["SCC" if dx is None else dx2col[dx]] = 1.0
     gt.append(dict(image=img_id, **row))
+    md.append(dict(image=img_id, age_approx=50, anatom_site_general="posterior torso", lesion_id=lesion, sex="male"))
 gt.append(dict(image=rows[0]["image_id"], **{c: (1.0 if c == "NV" else 0.0) for c in cols}))   # a HAM image: must be excluded
+md.append(dict(image=rows[0]["image_id"], age_approx=50, anatom_site_general="posterior torso",
+               lesion_id=rows[0]["lesion_id"], sex="male"))
 Image.new("RGB", (60, 45)).save(os.path.join(isic, "ISIC_2019_Training_Input", rows[0]["image_id"] + ".jpg"))
 pd.DataFrame(gt).to_csv(os.path.join(isic, "ISIC_2019_Training_GroundTruth.csv"), index=False)
+pd.DataFrame(md).to_csv(os.path.join(isic, "ISIC_2019_Training_Metadata.csv"), index=False)
+
+# Derm7pt: release_v0/meta/meta.csv + release_v0/images/<folder>/<file>.jpg; three diagnoses are dropped
+d7 = os.path.join(os.path.dirname(out), "SYNTH_DERM7PT", "release_v0")
+os.makedirs(os.path.join(d7, "meta"), exist_ok=True)
+d7_dx = {"basal cell carcinoma": "bcc", "clark nevus": "nv", "reed or spitz nevus": "nv", "blue nevus": "nv",
+         "melanoma (in situ)": "mel", "melanoma (less than 0.76 mm)": "mel", "dermatofibroma": "df",
+         "vascular lesion": "vasc", "seborrheic keratosis": "bkl", "lentigo": None, "melanosis": None,
+         "melanoma metastasis": None}
+cases = []
+for j in range(60):
+    name = list(d7_dx)[j % len(d7_dx)]
+    folder = f"F{j % 3}l"
+    os.makedirs(os.path.join(d7, "images", folder), exist_ok=True)
+    im = Image.new("RGB", (64, 48), (190, 175, 165))
+    ImageDraw.Draw(im).ellipse([16 + j % 5, 10, 46 + j % 7, 36], fill=colors.get(d7_dx[name], (90, 90, 90)))
+    im.save(os.path.join(d7, "images", folder, f"d{j:03d}.jpg"))
+    Image.new("RGB", (64, 48)).save(os.path.join(d7, "images", folder, f"c{j:03d}.jpg"))
+    cases.append(dict(case_num=j + 1, diagnosis=name, seven_point_score=0, clinic=f"{folder}/c{j:03d}.jpg",
+                      derm=f"{folder}/d{j:03d}.jpg"))
+pd.DataFrame(cases).to_csv(os.path.join(d7, "meta", "meta.csv"), index=False)
 
 ph2 = os.path.join(os.path.dirname(out), "SYNTH_PH2")
 lines = ["|| Name || Histological Diagnosis || Clinical Diagnosis || Asymmetry ||"]
@@ -85,4 +117,4 @@ for j in range(30):
     im.save(os.path.join(d, name + ".bmp"))
     lines.append(f"|| {name} ||  || {diag} || 0 ||")
 open(os.path.join(ph2, "PH2_dataset.txt"), "w").write("\n".join(lines))
-print("synthetic ISIC 2019 and PH2 written")
+print("synthetic ISIC 2019, PH2 and Derm7pt written")

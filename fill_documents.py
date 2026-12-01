@@ -100,7 +100,7 @@ def main():
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
                     help="extra values, e.g. --set CODE_URL=https://github.com/<user>/<repo>")
     a = ap.parse_args()
-    values = json.load(open(a.values))
+    values = json.load(open(a.values, encoding="utf-8"))
     for kv in a.set:
         k, v = kv.split("=", 1)
         values[k] = v

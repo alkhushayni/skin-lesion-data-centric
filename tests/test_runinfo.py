@@ -1,16 +1,14 @@
-"""Per-process configuration files, selected hyper-parameters, and the pre-registered statistics rules."""
+"""Per-process configuration files and selected hyper-parameters (the statistics are in test_stats.py)."""
 import glob
-import json
 import os
 import re
 import subprocess
 import sys
 
-import numpy as np
 import pytest
 
 import runinfo
-from config import Config, DEFAULT_FULL_STRATEGIES, EXTRA_TRAIN_SEEDS
+from config import Config
 from runinfo import (config_differences, load_selection, locked_update_json, read_process_configs,
                      resolve_hparams, write_process_config)
 
@@ -42,6 +40,18 @@ def test_two_processes_keep_two_configuration_files(tmp_path):
         assert r["config"]["max_epochs"] == 40 and r["budget_models"] == Config().budget_models
     assert not os.path.exists(tmp_path / "config.json")
     assert config_differences(recs) == {}                     # models and folds may differ between processes
+
+
+def test_the_derm7pt_folder_is_part_of_the_record(tmp_path, monkeypatch):
+    """external.py reads the folder from DERM7PT_DIR while Config has no field for it: the record names it."""
+    monkeypatch.setenv("DERM7PT_DIR", "data/Derm7pt")
+    write_process_config(str(tmp_path / "with"), Config())
+    monkeypatch.delenv("DERM7PT_DIR")
+    write_process_config(str(tmp_path / "without"), Config())
+    assert read_process_configs(str(tmp_path / "with"))[0]["derm7pt_dir"] == "data/Derm7pt"
+    assert read_process_configs(str(tmp_path / "without"))[0]["derm7pt_dir"] == ""
+    rows = runinfo.process_config_table(read_process_configs(str(tmp_path / "with")))
+    assert dict(record=rows[0]["record"], setting="derm7pt_dir", value="data/Derm7pt") in rows
 
 
 def test_a_record_is_never_replaced(tmp_path, monkeypatch):
@@ -89,80 +99,3 @@ def test_selection_rule_prefers_validation_macro_f1_then_the_smaller_value():
     assert FOLD == 0
     assert [(p, v, k) for p, v, k in STAGES] == [("lr", [1e-4, 3e-5, 1e-5], "baseline"), ("focal_gamma", [1.0, 2.0], "focal"),
                                                   ("ldam_max_margin", [0.3, 0.5], "ldam_drw")]
-
-
-# ---------------------------------------------------------------- statistics of ANALYSIS_PLAN.md
-def test_holm_adjustment_by_hand():
-    from analyze import holm
-    # sorted p: 0.01, 0.02, 0.03, 0.20 -> x4, x3, x2, x1 with a running maximum
-    assert holm([0.03, 0.01, 0.20, 0.02]) == pytest.approx([0.06, 0.04, 0.20, 0.06])
-    assert holm([0.5, 0.9]) == pytest.approx([1.0, 1.0])
-
-
-def test_decision_rule_needs_both_the_p_value_and_the_seed_noise_floor():
-    from analyze import counts
-    assert counts(delta=0.030, p_holm=0.01, floor=0.020) is True
-    assert counts(delta=-0.030, p_holm=0.01, floor=0.020) is True        # a loss counts by the same rule
-    assert counts(delta=0.015, p_holm=0.01, floor=0.020) is False        # inside the seed noise
-    assert counts(delta=0.030, p_holm=0.05, floor=0.020) is False        # p must be below 0.05
-    assert counts(delta=0.030, p_holm=0.01, floor=float("nan")) is False  # no seed runs: nothing counts
-    assert counts(delta=0.030, p_holm=0.01, floor=None) is False
-    assert counts(delta=0.020, p_holm=0.01, floor=0.020) is False        # must exceed the floor
-
-
-def test_families_are_the_pre_registered_ones():
-    from analyze import FULL_FAMILY, BUDGET_FAMILY, EXTERNAL_FAMILIES
-    assert [s for s, ref in FULL_FAMILY] == ["cwl", "focal", "oversample", "diffusion_sd", "logit_adjusted_loss",
-                                            "ldam_drw", "crt", "posthoc_la"]
-    assert all(ref == "baseline" for _, ref in FULL_FAMILY)
-    assert len(FULL_FAMILY) * len(Config().models) == 32 and len(BUDGET_FAMILY) * len(Config().budget_models) == 27
-    assert EXTERNAL_FAMILIES == {"isic2019": "macro_f1", "ph2": "mel_auc"}
-    assert EXTRA_TRAIN_SEEDS == [1, 2, 3] and DEFAULT_FULL_STRATEGIES[0] == "baseline"
-
-
-def _fake_seed_run(root, seed, model, n_folds, accuracy, rng):
-    """Baseline results of one extra seed: `accuracy` of the predictions are right, the rest are wrong."""
-    for k in range(n_folds):
-        d = os.path.join(root, f"seed{seed}", f"fold{k}", model)
-        os.makedirs(d, exist_ok=True)
-        y = np.tile(np.arange(7), 20)
-        pred = np.where(rng.random(len(y)) < accuracy, y, (y + 1) % 7)
-        probs = np.eye(7, dtype=np.float32)[pred]
-        ids = np.array([f"f{k}_{i}" for i in range(len(y))])
-        np.savez_compressed(os.path.join(d, "baseline.npz"), probs=probs, y=y, image_id=ids, lesion_id=ids)
-        json.dump(dict(fold=k, model=model, strategy="baseline"), open(os.path.join(d, "baseline.json"), "w"))
-
-
-def test_seed_noise_floor_is_twice_the_sd_over_the_three_extra_seeds(tmp_path):
-    from analyze import load_runs, pooled, seed_noise_floors, statistic
-    rng = np.random.default_rng(0)
-    for seed, acc in zip(EXTRA_TRAIN_SEEDS, (0.70, 0.75, 0.80)):
-        _fake_seed_run(str(tmp_path), seed, "panderm", 5, acc, rng)
-    for seed in EXTRA_TRAIN_SEEDS[:2]:                                   # a backbone with only two of three seeds
-        _fake_seed_run(str(tmp_path), seed, "convnext_tiny", 5, 0.7, rng)
-    floors, table = seed_noise_floors(str(tmp_path), ["panderm", "convnext_tiny", "dinov2_vitb14"], 5)
-    f1 = []
-    for seed in EXTRA_TRAIN_SEEDS:
-        p = pooled(load_runs(os.path.join(tmp_path, f"seed{seed}")), "panderm", "baseline")
-        f1.append(statistic(p["y"], p["probs"], "macro_f1"))
-    assert floors == {("panderm", "internal"): pytest.approx(2 * np.std(f1, ddof=1))}
-    assert floors[("panderm", "internal")] > 0.05
-    row = table[table.model == "convnext_tiny"].iloc[0]
-    assert np.isnan(row.floor) and np.isnan(row.seed3)                   # incomplete: reported, but no floor
-    assert seed_noise_floors(None, ["panderm"], 5)[0] == {}
-
-
-def test_paired_bootstrap_detects_a_real_difference_and_not_a_copy():
-    from analyze import paired_test
-    rng = np.random.default_rng(0)
-    n = 700
-    y = np.tile(np.arange(7), n // 7)
-    ids = np.array([f"i{i}" for i in range(n)])
-    lesions = np.array([f"l{i // 2}" for i in range(n)])                 # two images per lesion
-    good = np.eye(7, dtype=np.float32)[np.where(rng.random(n) < 0.9, y, (y + 1) % 7)]
-    bad = np.eye(7, dtype=np.float32)[np.where(rng.random(n) < 0.6, y, (y + 1) % 7)]
-    A, B = (dict(probs=p, y=y, image_id=ids, lesion_id=lesions) for p in (good, bad))
-    t = paired_test(A, B, 400, seed=1)
-    assert t["d_macro_f1"] > 0.2 and t["f1_lo"] > 0 and t["p_boot"] == pytest.approx(1 / 400)
-    same = paired_test(A, dict(A), 400, seed=1)
-    assert same["d_macro_f1"] == 0 and same["p_boot"] == 1.0

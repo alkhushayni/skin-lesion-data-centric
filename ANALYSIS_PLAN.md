@@ -204,3 +204,163 @@ Added, descriptive only (no test, no decision depends on it): per fold and class
 (Inception, 2048 features) of the generated images against the training-fold images of the class, the
 nearest-neighbour SSIM and LPIPS of every generated image to those training images, and the share of
 generated images with nearest-neighbour SSIM above 0.9 (memorisation check).
+
+---
+
+## Amendment 1 (2026-12-01, before any real experiment was run)
+
+Added after protocol v2 was merged and before any protocol-v2 experiment was run: no result of a real
+run existed when this was written (only unit tests and the CPU smoke test on synthetic images). The
+text above this line is unchanged and the tag `analysis-plan-v2` still points to it. Families F1, F2,
+E1 and E2, their statistics, their sizes and the decision rule of section 7 are not changed by this
+amendment. What it adds is reported next to them and never replaces them.
+
+### A1.1 ISIC 2019: lesion identifier and site
+
+- `lesion_id` is read from `ISIC_2019_Training_Metadata.csv`. The share of the non-HAM images that have
+  one is reported. The bootstrap of E1 is clustered by lesion for these images and by image for the
+  others, as section 6 says; every comparison table has a column `bootstrap_unit` (`lesion`, `image`
+  or `lesion+image`) and the share of images with a lesion identifier.
+- Every non-HAM image gets a site, BCN (BCN20000) or MSK. Rule 1, wherever a `lesion_id` exists: its
+  prefix (`BCN_` is BCN, `MSK` followed by anything is MSK). Rule 2, for images without `lesion_id` or
+  with another prefix: the image name (`_downsampled` in the name, or a number below ISIC_0024306, the first HAM10000 image, is
+  MSK; a number above ISIC_0034320, the last HAM10000 image, is BCN). The loader prints how many images
+  each rule placed, how often the two rules agree where both apply, and the images per site and class.
+  An image that neither rule places is `unknown`: it stays in E1 and is in no per-site analysis.
+- If a non-HAM image carries a HAM10000 `lesion_id`, the loader reports the number. Such images get the
+  site `HAM`, stay in the set (the paragraph "Data" defines it by image), are in no per-site analysis and
+  are named as a limitation.
+
+### A1.2 Derm7pt as a third external test set
+
+Derm7pt (Kawahara et al. 2019; 1,011 cases, one dermoscopic image per case is used) is an external
+dermoscopic test set from a source other than the ISIC archive. It is never used for training, model
+selection or tuning. A diagnosis is mapped to a HAM10000 class only where the mapping is not in doubt;
+the other cases are dropped:
+
+| Derm7pt diagnosis | HAM10000 class |
+|---|---|
+| basal cell carcinoma | `bcc` |
+| blue nevus, clark nevus, combined nevus, congenital nevus, dermal nevus, recurrent nevus, reed or spitz nevus | `nv` (HAM10000 `nv` holds all variants of melanocytic nevi) |
+| melanoma, melanoma (in situ), melanoma (less than 0.76 mm), melanoma (0.76 to 1.5 mm), melanoma (more than 1.5 mm) | `mel` |
+| dermatofibroma | `df` |
+| vascular lesion | `vasc` |
+| seborrheic keratosis | `bkl` |
+| melanoma metastasis | dropped (not a primary melanoma) |
+| lentigo | dropped (solar lentigo would be `bkl`, lentigo simplex would not; the label does not say which) |
+| melanosis, miscellaneous | dropped (no HAM10000 class) |
+
+Derm7pt has no `akiec` case. On an external set (or a site) that lacks a class, macro-F1 is the mean
+of the F1 values of the classes that have an image there; a prediction of the absent class is an error
+for the true class. On ISIC 2019 as a whole all 7 classes are present, so E1 is computed as before.
+
+| Family | Comparisons | Backbones | Size |
+|---|---|---|---|
+| E3 external, Derm7pt | the 8 comparisons of F1, Delta macro-F1 on the mapped Derm7pt images | 4 | 32 |
+
+E3 uses the mean probabilities of the 5 fold models, a bootstrap by image (one image per case), Holm
+within E3, and the seed-noise floor computed on Derm7pt, exactly as E1. It is a check of transfer like
+E1 and E2. The limit of section 2 applies: we cannot check whether the pre-training images of DINOv2
+or PanDerm include Derm7pt images. If Derm7pt cannot be obtained, E3 is reported as not run.
+
+### A1.3 Prior-shift analysis (every external multi-class result: ISIC 2019, Derm7pt)
+
+The class frequencies of the external sets differ from HAM10000. Every external macro-F1 is therefore
+reported three ways:
+
+- (a) raw: the probabilities as predicted (this is E1 and E3);
+- (b) EM prior adaptation (Saerens, Latinne and Decaestecker 2002) on the unlabelled external images:
+  starting from the source prior, q_ic proportional to p_ic x prior_c / source_c and
+  prior_c = mean_i q_ic are iterated until no prior changes by more than 1e-8 (at most 10,000
+  iterations; the number of iterations and whether the rule was met are reported); the adapted
+  probabilities q are evaluated. No external label is used;
+- (c) oracle: the same correction with the true class frequencies of the external images. It uses the
+  labels, so it is an upper reference only: it is reported and never tested.
+
+Fixed in advance: the source prior of a condition is the mean class probability of its pooled
+out-of-fold predictions on HAM10000, not the label frequencies. Reason: conditions trained with
+re-weighting, re-sampling or logit adjustment do not output posteriors under the training frequencies;
+with this choice the adaptation leaves predictions on data without shift unchanged for every condition
+(Alexandari et al. 2020). The probabilities are not re-calibrated before the adaptation. The priors
+are estimated once per set (or site) from the ensemble probabilities and are held fixed in the
+bootstrap, so the interval does not include the uncertainty of the prior estimate. The estimated, the
+source and the true priors are reported. If runs or seed runs lack the predictions of an external set,
+the analysis names the families with missing comparisons or without a floor; nothing is counted there.
+
+The paired comparisons of E1 and E3 are run under (a) and under (b). PH2 (E2, melanoma AUC of two
+classes) has no prior-shift analysis.
+
+### A1.4 Per-site analysis (ISIC 2019: BCN, MSK)
+
+Everything of A1.3 and the comparisons of E1 are repeated within each site, with macro-F1 over the
+classes that have an image in the site and the priors of (b) and (c) estimated within the site.
+
+### A1.5 Families, floors and standing of the added analyses
+
+| Family | Set, site, probabilities | Size |
+|---|---|---|
+| E1-em | ISIC 2019, all sites, EM-adapted | 32 |
+| E1-BCN, E1-MSK | ISIC 2019, one site, raw | 32 each |
+| E1-BCN-em, E1-MSK-em | ISIC 2019, one site, EM-adapted | 32 each |
+| E3-em | Derm7pt, EM-adapted | 32 |
+
+Each is the 8 comparisons of F1 on 4 backbones, Holm-adjusted within the family. The seed-noise floor
+of a family is 2 x the standard deviation of the baseline's statistic over the 3 extra seeds, computed
+the same way as the family (same set, same site, same adjustment, each seed with its own source
+prior). Every comparison table has a column `meaningful`: Holm-adjusted bootstrap p below 0.05 AND
+absolute Delta above that floor (the rule of section 7).
+
+These six families are sensitivity analyses of E1 and E3. They are reported in full and are used to
+say whether a result of E1 or E3 holds after prior adaptation and in each site. They are not counted
+as further gains or losses.
+
+### A1.6 Two points of section 6 made explicit
+
+- "Families ... do not shrink": if comparisons of a family are missing because runs are incomplete,
+  the Holm adjustment still uses the full size of the family (the missing comparisons count as
+  p = 1). With complete runs this changes nothing.
+- All tables of the supplement are generated from the saved predictions and from the configuration
+  records of all processes (section 9); the paired comparisons are written to
+  `comparisons_internal.csv` (F1, F2) and `comparisons_external.csv` (E1, E2, E3 and the families of
+  A1.5 and A1.7).
+
+### A1.7 Label-budget comparisons on the external sets
+
+The label-budget conditions predict the external sets like the full-label conditions do. Their
+comparisons are tested there too, as families of their own:
+
+| Family | Comparisons | Backbones | Size |
+|---|---|---|---|
+| EB1 external label-budget, ISIC 2019 | the 9 comparisons of F2, Delta macro-F1 on the ISIC 2019 non-HAM images | 3 | 27 |
+| EB2 external label-budget, PH2 | the 9 comparisons of F2, Delta melanoma AUC (melanoma vs nevus) on PH2 | 3 | 27 |
+| EB3 external label-budget, Derm7pt | the 9 comparisons of F2, Delta macro-F1 on the mapped Derm7pt images | 3 | 27 |
+
+Each condition and each reference is the mean of the class probabilities of its 5 fold models at the
+final 50 % budget. The bootstrap is that of the set (E1, E2, E3), Holm is applied within each family
+at its fixed size, and the decision rule of section 7 applies. The seed-noise floor is the one of the
+same set (the `baseline` with full labels over the 3 extra seeds), in the same way as F2 uses the
+internal floor of F1: no label-budget condition is trained with extra seeds.
+
+EB1, EB2 and EB3 are a check of transfer of F2, as E1, E2 and E3 are of F1: they are reported next to
+F2 and never replace it.
+
+Sensitivity families, as in A1.5 and with the same standing (reported in full, not counted as further
+gains or losses), each the 9 comparisons of F2 on 3 backbones (27) with the floor of the same set,
+site and adjustment:
+
+| Family | Set, site, probabilities | Size |
+|---|---|---|
+| EB1-em | ISIC 2019, all sites, EM-adapted | 27 |
+| EB1-BCN, EB1-MSK | ISIC 2019, one site, raw | 27 each |
+| EB1-BCN-em, EB1-MSK-em | ISIC 2019, one site, EM-adapted | 27 each |
+| EB3-em | Derm7pt, EM-adapted | 27 |
+
+### A1.8 Conditions of the full-label families of this amendment
+
+E3 and the families of A1.5 are "the 8 comparisons of F1". Where a deviation recorded in this file
+replaces a condition of F1, they follow it. Deviation 1 (section 10, written with the code of that
+condition on the day of this amendment and before any real experiment) puts `diffusion_sd` (Stable
+Diffusion 1.5 with a LoRA trained on the training fold) in the place of `diffusion` in F1, E1 and E2.
+The same holds for E3 and the families of A1.5: `diffusion_sd` is compared with `baseline` exactly as
+the other 7 full-label conditions are, and every family keeps 8 conditions and 32 comparisons.
+`diffusion`, like every condition outside the protocol, is described in the tables and never tested.
