@@ -1,0 +1,5 @@
+site,images,images_with_lesion_id,images_without_lesion_id,lesions,bootstrap_clusters,max_images_per_lesion,site_by_lesion_id_prefix,site_by_image_name,n_akiec,n_bcc,n_bkl,n_df,n_mel,n_nv,n_vasc
+all,14885,12801,2084,4255,6339,31,12801,2084,737,2809,1525,124,3409,6170,111
+BCN,11982,11982,0,3454,3454,31,11982,0,737,2809,1138,124,2857,4206,111
+MSK,2903,819,2084,801,2885,4,819,2084,0,0,387,0,552,1964,0
+unknown,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0

@@ -1,0 +1,15 @@
+item,published,recomputed,match
+ext_full cnn cwl vs baseline: delta macro-F1,-0.0070192,-0.0070191582806561625,True
+ext_full cnn cwl vs baseline: n01,5072.0,5072.0,True
+ext_full cnn cwl vs baseline: n10,2019.0,2019.0,True
+ext_full resnet50 diffusion vs baseline: delta macro-F1,0.0489246,0.048924635925643334,True
+ext_full resnet50 diffusion vs baseline: n01,804.0,804.0,True
+ext_full resnet50 diffusion vs baseline: n10,1422.0,1422.0,True
+ext_budget efficientnet_b0 st_cwl vs selftrain: delta macro-F1,-0.0217198,-0.021719846843960333,True
+ext_budget efficientnet_b0 st_cwl vs selftrain: n01,616.0,616.0,True
+ext_budget efficientnet_b0 st_cwl vs selftrain: n10,344.0,344.0,True
+Table 3 cnn baseline: internal macro-F1 (mean of 5 folds),0.448,0.4484867506306319,True
+Table 3 resnet50 baseline: internal macro-F1 (mean of 5 folds),0.691,0.6909905198543349,True
+Table 3 mobilenetv2 baseline: internal macro-F1 (mean of 5 folds),0.676,0.6758685817679493,True
+Table 3 efficientnet_b0 baseline: internal macro-F1 (mean of 5 folds),0.694,0.6943860507600706,True
+Table 3 vit_b16 baseline: internal macro-F1 (mean of 5 folds),0.653,0.6530154162335033,True

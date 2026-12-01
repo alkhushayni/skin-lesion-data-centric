@@ -1,0 +1,17 @@
+check,ok,detail
+"internal: image_id of every .npz = images of its fold in folds.csv, in order",True,205 of 205 runs
+internal: lesion_id of every .npz = folds.csv,True,205 of 205 runs
+internal: y of every .npz = dx of folds.csv,True,205 of 205 runs
+"internal: image_id of every .npz = 'test' of splits/fold<k>.json, in order",True,205 of 205 runs
+internal: the 5 folds of a condition cover every HAM10000 image once,True,41 of 41 model x condition with every fold (0 without); 10015 images
+"internal: folds.csv = HAM10000_metadata.csv sorted by image_id (image, lesion, dx)",True,"10015 images, 7470 lesions"
+internal: no lesion in two folds,True,max folds per lesion 1
+isic2019: every .npz has ext_isic2019 with one row per image of external_isic2019.csv,True,"205 of 205 runs, rows [14885], csv 14885"
+isic2019: external_isic2019.csv is sorted by image_id without duplicates,True,14885 images
+isic2019: macro_f1 of every run from the saved probabilities and rebuilt labels = the value stored in its .json,True,"205 runs, max abs difference 0.00e+00"
+ph2: every .npz has ext_ph2 with one row per image of external_ph2.csv,True,"205 of 205 runs, rows [200], csv 200"
+ph2: external_ph2.csv is sorted by image_id without duplicates,True,200 images
+ph2: mel_auc of every run from the saved probabilities and rebuilt labels = the value stored in its .json,True,"205 runs, max abs difference 0.00e+00"
+"isic2019: external_isic2019.csv = rows rebuilt from ISIC_2019_Training_GroundTruth.csv and HAM10000_metadata.csv with the v1 rule (image and dx, in order)",True,"rebuilt 14885, csv 14885, only rebuilt 0, only csv 0"
+isic2019: image order of the v1 image cache (images_224_ids.json) = external_isic2019.csv,True,14885 ids
+ph2: image order of the v1 image cache (images_224_ids.json) = external_ph2.csv,True,200 ids
