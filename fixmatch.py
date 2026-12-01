@@ -11,7 +11,7 @@ from torchvision.transforms import v2 as T
 
 from data import train_transform, IMAGENET_MEAN, IMAGENET_STD
 from metrics import compute_metrics
-from train import predict, make_loader, _autocast
+from train import predict, make_loader, make_optimizer, make_scheduler, _autocast
 
 
 def strong_transform():
@@ -41,10 +41,11 @@ class UnlabelledPair(Dataset):
 def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag=""):
     dev = cfg.device
     model.to(dev)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    opt = make_optimizer(model, cfg.lr, cfg)          # same optimiser and schedule shape as train_model
     use_amp = cfg.amp and dev.startswith("cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     lab = make_loader(labelled_ds, cfg, shuffle=True)
+    sched = make_scheduler(opt, len(lab), cfg.fixmatch_epochs, cfg)
     unl = DataLoader(UnlabelledPair(images, unlabelled_idx), batch_size=cfg.batch_size * cfg.fixmatch_mu, shuffle=True,
                      num_workers=cfg.num_workers, drop_last=True, persistent_workers=cfg.num_workers > 0)
     unl_it = iter(unl)
@@ -75,6 +76,7 @@ def train_fixmatch(model, labelled_ds, images, unlabelled_idx, val_ds, cfg, tag=
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
+            sched.step()
             sl, su, sm, nb = sl + loss_l.item(), su + loss_u.item(), sm + mask.mean().item(), nb + 1
         vm = compute_metrics(val_y, predict(model, val_ds, cfg))
         for k, v in zip(hist, (ep, sl / nb, su / nb, sm / nb, vm["macro_f1"])):

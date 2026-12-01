@@ -43,7 +43,15 @@ def load_isic2019(root, ham_ids):
     gt = gt[gt.image_id.isin(paths)].copy()
     gt["path"] = gt.image_id.map(paths)
     gt["label"] = gt.dx.map({c: i for i, c in enumerate(CLASSES)}).astype(int)
-    return gt.sort_values("image_id").reset_index(drop=True)[["image_id", "dx", "label", "path"]]
+    # bootstrap cluster: the lesion where ISIC_2019_Training_Metadata.csv names one, else the image itself
+    gt["cluster_id"] = gt.image_id
+    meta_csv = glob(os.path.join(root, "**", "ISIC_2019_Training_Metadata.csv"), recursive=True)
+    if meta_csv:
+        md = pd.read_csv(meta_csv[0])
+        if {"image", "lesion_id"} <= set(md.columns):
+            lesion = gt.image_id.map(md.dropna(subset=["lesion_id"]).set_index("image").lesion_id.astype(str))
+            gt["cluster_id"] = lesion.where(lesion.notna(), gt.image_id)
+    return gt.sort_values("image_id").reset_index(drop=True)[["image_id", "dx", "label", "path", "cluster_id"]]
 
 
 def load_ph2(root):
@@ -82,7 +90,8 @@ def load_ph2(root):
     df["path"] = df.image_id.map(paths)
     df["label"] = np.where(df.mel, CLASSES.index("mel"), CLASSES.index("nv"))
     df["dx"] = np.where(df.mel, "mel", "nv")
-    return df.sort_values("image_id").reset_index(drop=True)[["image_id", "dx", "label", "path"]]
+    df["cluster_id"] = df.image_id                           # one image per lesion
+    return df.sort_values("image_id").reset_index(drop=True)[["image_id", "dx", "label", "path", "cluster_id"]]
 
 
 def load_external(cfg, ham_ids):

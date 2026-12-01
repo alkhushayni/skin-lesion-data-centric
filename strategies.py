@@ -1,12 +1,20 @@
 """All experimental conditions.
 
-Full-label regime (all labelled training images):
-  baseline    standard cross-entropy
-  cwl         class-weighted cross-entropy, w_c = N / (C n_c)
-  focal       focal loss (gamma = 2)
-  oversample  random oversampling (class-balanced sampling with replacement)
-  dcgan       + synthetic minority images from one DCGAN per minority class
-  diffusion   + synthetic minority images from one class-conditional diffusion model per fold
+Full-label regime (all labelled training images). Every class prior, weight, margin and sampling weight
+is computed from the labels of the training images of the fold (ctx.s["train"]) and nothing else:
+  baseline             standard cross-entropy
+  cwl                  class-weighted cross-entropy, w_c = N / (C n_c)
+  focal                focal loss (gamma selected on validation, fold 0)
+  oversample           random oversampling (class-balanced sampling with replacement)
+  diffusion            + synthetic minority images from one class-conditional diffusion model per fold
+  logit_adjusted_loss  logit-adjusted cross-entropy (Menon et al. 2021), tau = 1
+  ldam_drw             LDAM loss on a normalised output layer + deferred re-weighting from 60 % of max_epochs
+  crt                  classifier re-training: frozen features of the trained baseline, new output layer,
+                       10 epochs with class-balanced sampling
+  posthoc_la           post-hoc logit adjustment of the saved baseline probabilities (no training)
+ kept in the code, not part of protocol v2:
+  dcgan                + synthetic minority images from one DCGAN per minority class
+  balanced_softmax     balanced softmax (Ren et al. 2020); the same loss as logit_adjusted_loss with tau = 1
 Label-budget regime (50 % of the training fold labelled):
   sup50       supervised on the 50 % labelled subset                     (reference for selftrain, st_cwl, fixmatch)
   selftrain   iterative pseudo-labelling of the other 50 %
@@ -16,23 +24,30 @@ Label-budget regime (50 % of the training fold labelled):
   al_lc / al_entropy / al_bald / al_coreset   active learning with least-confidence, entropy, BALD, core-set
   al_cwl      al_lc with class-weighted loss                               (combination)
 """
+import dataclasses
 import os
 
 import numpy as np
 import torch
 
-from config import CLASSES, MODELS
+from config import CLASSES, MODELS, FULL_STRATEGIES
 from data import ImageSet, train_transform, eval_transform
+from losses import Criterion, class_priors, class_weights_from, posthoc_logit_adjust
 from metrics import compute_metrics, binary_melanoma_metrics
-from models import build_model
-from train import (train_model, predict, predict_mc_dropout, extract_features, class_weights_from,
-                   balanced_sampler)
+from models import build_model, use_normed_head, freeze_all_but_head, reset_head
+from train import train_model, predict, predict_mc_dropout, extract_features, balanced_sampler
 
 C = len(CLASSES)
+LOSS_KIND = {"focal": "focal", "logit_adjusted_loss": "logit_adjusted", "balanced_softmax": "balanced_softmax",
+             "ldam_drw": "ldam_drw"}
 
 
 class FoldContext:
-    def __init__(self, images, meta, splits, cfg, fold, model_name, pretrained, work_dir, external=None):
+    """One backbone on one fold. `hp` holds the hyper-parameters selected for the backbone (lr, focal_gamma,
+    ldam_max_margin); they replace the config defaults for everything this context trains."""
+
+    def __init__(self, images, meta, splits, cfg, fold, model_name, pretrained, work_dir, external=None, hp=None):
+        cfg = dataclasses.replace(cfg, **hp) if hp else cfg
         self.images, self.meta, self.s, self.cfg = images, meta, splits, cfg
         self.fold, self.model_name, self.pretrained, self.work_dir = fold, model_name, pretrained, work_dir
         self.y = meta.label.values
@@ -40,11 +55,16 @@ class FoldContext:
         self.test_ds = ImageSet(images, splits["test"], self.y[splits["test"]], eval_transform())
         self.external = {n: (m, ImageSet(imgs, np.arange(len(m)), m.label.values, eval_transform()))
                          for n, (m, imgs) in (external or {}).items()}
-        self.model_seed = cfg.seed + 10 * fold + MODELS.index(model_name)
+        self.model_seed = cfg.run_seed + 10 * fold + MODELS.index(model_name)
 
-    def new_model(self):
+    def train_labels(self):
+        """Labels of the training images of this fold: the only source of priors, weights and margins."""
+        return self.y[self.s["train"]]
+
+    def new_model(self, normed_head=False):
         torch.manual_seed(self.model_seed)            # identical initial weights for every condition
-        return build_model(self.model_name, C, self.pretrained)
+        model = build_model(self.model_name, C, self.pretrained, self.cfg)
+        return use_normed_head(model, self.cfg.ldam_scale) if normed_head else model
 
     def train_set(self, idx, labels=None, extra_x=None, extra_y=None):
         labels = self.y[idx] if labels is None else labels
@@ -61,6 +81,10 @@ class FoldContext:
         return os.path.join(self.work_dir, f"_{name}_state.pt")
 
 
+def _external_metrics(name, labels, p):
+    return binary_melanoma_metrics(labels, p) if name == "ph2" else compute_metrics(labels, p)
+
+
 def _result(ctx, model, hist, seconds, extras=None):
     probs, test_m = ctx.evaluate(model)
     vp = predict(model, ctx.val_ds, ctx.cfg)
@@ -68,36 +92,103 @@ def _result(ctx, model, hist, seconds, extras=None):
     for name, (m, ds) in ctx.external.items():
         p = predict(model, ds, ctx.cfg)
         ext_probs[name] = p
-        ext_metrics[name] = binary_melanoma_metrics(m.label.values, p) if name == "ph2" \
-            else compute_metrics(m.label.values, p)
-    return dict(probs=probs, test_metrics=test_m, val_metrics=compute_metrics(ctx.y[ctx.s["val"]], vp),
+        ext_metrics[name] = _external_metrics(name, m.label.values, p)
+    return dict(probs=probs, val_probs=vp, test_metrics=test_m,
+                val_metrics=compute_metrics(ctx.y[ctx.s["val"]], vp),
                 external_probs=ext_probs, external_metrics=ext_metrics,
                 history=hist, train_seconds=seconds, extras=extras or {})
 
 
 # ======================================================================= full-label regime
-def run_full(ctx, tag, kind, synth=None):
+def fit_full(ctx, tag, kind, synth=None):
+    """Train one full-label condition. Returns (model, history, seconds, extras); predicts on the
+    validation set only (scripts/select_lr.py uses this, so selection never sees a test fold)."""
     train_idx = ctx.s["train"]
-    y = ctx.y[train_idx]
+    y = ctx.train_labels()                                # the training fold: nothing else enters a statistic
+    cfg = ctx.cfg
     extras, kw = {}, {}
     if kind == "cwl":
         w = class_weights_from(y, C)
         kw["class_weights"] = w
         extras["class_weights"] = dict(zip(CLASSES, map(float, w)))
-    elif kind == "focal":
-        kw["loss"] = "focal"
-        extras["gamma"] = ctx.cfg.focal_gamma
     elif kind == "oversample":
         kw["sampler"] = balanced_sampler(y, ctx.model_seed)
+    elif kind in LOSS_KIND:
+        kw["criterion"] = Criterion(LOSS_KIND[kind], y, C, cfg, cfg.device, cfg.max_epochs)
+        extras.update(kw["criterion"].info)
     ex_x = ex_y = None
     if kind in ("dcgan", "diffusion"):
         ex_x, ex_y, report = synth
         extras["synthetic_per_class"] = {CLASSES[c]: int((ex_y == c).sum()) for c in range(C)}
         extras["generator_seconds_fold"] = sum(v.get("train_seconds", 0) + v.get("sample_seconds", 0)
                                                for v in report.values())
-    model, hist, sec = train_model(ctx.new_model(), ctx.train_set(train_idx, extra_x=ex_x, extra_y=ex_y),
-                                   ctx.val_ds, ctx.cfg, tag=tag, **kw)
+    model, hist, sec = train_model(ctx.new_model(normed_head=kind == "ldam_drw"),
+                                   ctx.train_set(train_idx, extra_x=ex_x, extra_y=ex_y), ctx.val_ds, cfg, tag=tag, **kw)
+    return model, hist, sec, extras
+
+
+def run_full(ctx, tag, kind, synth=None):
+    model, hist, sec, extras = fit_full(ctx, tag, kind, synth)
+    if kind == "baseline":                                # crt starts from exactly this network
+        torch.save(model.state_dict(), ctx.state_path("baseline"))
     return _result(ctx, model, hist, sec, extras)
+
+
+def _load_baseline(ctx, tag):
+    """The trained baseline of this backbone and fold (retrained only if its weights were not kept)."""
+    model = ctx.new_model()
+    if os.path.exists(ctx.state_path("baseline")):
+        model.load_state_dict(torch.load(ctx.state_path("baseline"), map_location="cpu"))
+        return model.to(ctx.cfg.device), 0.0, False
+    model, _, sec = train_model(model, ctx.train_set(ctx.s["train"]), ctx.val_ds, ctx.cfg, tag=tag + " baseline")
+    return model, sec, True
+
+
+def fit_crt(ctx, tag):
+    """Classifier re-training (Kang et al. 2020): everything before the output layer of the trained
+    baseline is frozen (the network stays in inference mode, so BatchNorm statistics do not move either);
+    the output layer is re-initialised and trained with class-balanced sampling."""
+    cfg = ctx.cfg
+    model, base_sec, retrained = _load_baseline(ctx, tag)
+    torch.manual_seed(ctx.model_seed + 1)
+    freeze_all_but_head(reset_head(model))
+    model, hist, sec = train_model(model, ctx.train_set(ctx.s["train"]), ctx.val_ds, cfg, tag=tag,
+                                   sampler=balanced_sampler(ctx.train_labels(), ctx.model_seed), lr=cfg.crt_lr,
+                                   max_epochs=cfg.crt_epochs, patience=cfg.crt_epochs, head_only=True)
+    return model, hist, base_sec + sec, retrained
+
+
+def run_crt(ctx, tag):
+    cfg, y = ctx.cfg, ctx.train_labels()
+    model, hist, sec, retrained = fit_crt(ctx, tag)
+    return _result(ctx, model, hist, sec,
+                   extras=dict(crt_epochs=cfg.crt_epochs, crt_lr=cfg.crt_lr, baseline_retrained=retrained,
+                               class_priors=[float(p) for p in class_priors(y, C)]))
+
+
+def run_posthoc_la(ctx, tag):
+    """Post-hoc logit adjustment (Menon et al. 2021) of the saved baseline probabilities; no training.
+    The prior comes from the training images of the fold."""
+    path = os.path.join(ctx.work_dir, "baseline.npz")
+    if not os.path.exists(path):
+        raise SystemExit(f"{tag}: posthoc_la needs the finished baseline of the same backbone and fold ({path}).")
+    z = np.load(path, allow_pickle=True)
+    if list(z["image_id"]) != list(ctx.meta.image_id.values[ctx.s["test"]]) or "val_probs" not in z.files:
+        raise SystemExit(f"{tag}: {path} does not belong to this fold's test images or has no validation "
+                         f"probabilities; rerun the baseline.")
+    prior = class_priors(ctx.train_labels(), C)
+    adjust = lambda p: posthoc_logit_adjust(p, prior, ctx.cfg.la_tau).astype(np.float32)
+    probs, vp = adjust(z["probs"]), adjust(z["val_probs"])
+    ext_probs, ext_metrics = {}, {}
+    for name, (m, _) in ctx.external.items():
+        if f"ext_{name}" not in z.files:
+            raise SystemExit(f"{tag}: {path} has no predictions for the external set '{name}'; rerun the baseline.")
+        ext_probs[name] = adjust(z[f"ext_{name}"])
+        ext_metrics[name] = _external_metrics(name, m.label.values, ext_probs[name])
+    return dict(probs=probs, val_probs=vp, test_metrics=compute_metrics(ctx.y[ctx.s["test"]], probs),
+                val_metrics=compute_metrics(ctx.y[ctx.s["val"]], vp), external_probs=ext_probs,
+                external_metrics=ext_metrics, history={}, train_seconds=0.0,
+                extras=dict(tau=float(ctx.cfg.la_tau), class_priors=[float(p) for p in prior], source="baseline.npz"))
 
 
 # ======================================================================= semi-supervised
@@ -259,7 +350,11 @@ QUERY = {"random": ("random", False), "al_lc": ("lc", False), "al_entropy": ("en
 
 
 def run(ctx, strategy, tag, synth=None):
-    if strategy in ("baseline", "cwl", "focal", "oversample", "dcgan", "diffusion"):
+    if strategy == "crt":
+        return run_crt(ctx, tag)
+    if strategy == "posthoc_la":
+        return run_posthoc_la(ctx, tag)
+    if strategy in FULL_STRATEGIES:
         return run_full(ctx, tag, strategy, synth)
     if strategy == "sup50":
         return run_sup50(ctx, tag)
