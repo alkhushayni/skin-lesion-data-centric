@@ -1,5 +1,6 @@
 """Smoke-test data. The whole pipeline on CPU (hyper-parameter selection, every condition, the three extra
-seeds, the analysis; 105 runs + 15 seed runs, about 45 minutes on a desktop CPU), numbers meaningless:
+seeds, the analysis at the three label budgets; 180 runs + 15 seed runs, about an hour on a desktop CPU), numbers
+meaningless:
 
     bash tests/smoke.sh                      # writes to smoke_tmp/ ; PYTHON=<interpreter> to choose one
 
@@ -9,6 +10,7 @@ or step by step:
     python scripts/select_lr.py --data-dir data/SYNTH --cache-dir cache_s --models cnn --num-workers 0 \
         --no-pretrained --lr-selection results/smoke_lr_selection.json --set max_epochs=2 patience=1
     python run_experiments.py --data-dir data/SYNTH --isic2019-dir data/SYNTH_ISIC2019 --ph2-dir data/SYNTH_PH2 \
+        --derm7pt-dir data/SYNTH_DERM7PT \
         --cache-dir cache_s --out-dir results/smoke --models cnn --budget-models cnn --num-workers 0 --no-pretrained \
         --lr-selection results/smoke_lr_selection.json --no-quality \
         --set max_epochs=2 patience=1 crt_epochs=1 al_epochs_per_round=1 st_epochs_per_round=1 st_iterations=2 \

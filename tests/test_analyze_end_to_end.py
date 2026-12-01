@@ -4,7 +4,8 @@ The folder holds what run_experiments.py writes: one .npz/.json per fold, backbo
 test and external probabilities, the external label files, the quality reports of the generators, one
 process record and the baseline of the 3 extra seeds. It holds `diffusion_sd` (the synthetic-image condition
 of the protocol, Deviation 1 of the plan), the conditions outside the protocol (`diffusion`, `dcgan`,
-`balanced_softmax`) and the label-budget conditions for one backbone.
+`balanced_softmax`) and, for one backbone, every label-budget condition at the three budgets (files named
+<condition>_b10 / _b25 / _b50), also the four conditions that are outside the protocol.
 """
 import json
 import os
@@ -17,14 +18,16 @@ from docx import Document
 
 import analyze
 import stats
-from config import BUDGET_STRATEGIES, CLASSES, Config, EXTRA_TRAIN_SEEDS
+from config import AL_STRATEGIES, CLASSES, Config, DEFAULT_LABEL_BUDGETS, EXTRA_TRAIN_SEEDS, parse_run_name
 from runinfo import write_process_config
 
 C = len(CLASSES)
 N_FOLDS = 2
 MODELS = ["efficientnet_b0", "convnext_tiny"]           # the first one also runs the label-budget conditions
-ACC = {"baseline": 0.50, "diffusion_sd": 0.90, "sup50": 0.45, "st_cwl": 0.85}     # every other condition: 0.55
-AL = ["random", "al_lc", "al_entropy", "al_bald", "al_coreset", "al_cwl"]
+# accuracy of the made-up predictions; every other run: 0.55. At the 10 % budget fixmatch_da is far better than
+# its reference sup_b10 (a gain); at the 50 % budget the reference sup_b50 is far better than the two
+# semi-supervised conditions (two losses). Against the reference of another budget neither would show.
+ACC = {"baseline": 0.50, "diffusion_sd": 0.90, "fixmatch_da_b10": 0.90, "sup_b50": 0.90}
 
 
 def probs_for(rng, y, accuracy):
@@ -52,11 +55,12 @@ def external_sets():
 def extras_for(s, rng):
     if s in stats.FULL_CONDITIONS:
         return dict(generator_seconds_fold=120.0) if s in analyze.GENERATORS else {}
-    if s in AL:
-        curve = [dict(frac_labelled=0.2 + 0.05 * i, test_macro_f1=0.4 + 0.02 * i,
+    cond, budget = parse_run_name(s)
+    if cond in AL_STRATEGIES:
+        curve = [dict(frac_labelled=budget * (0.5 + i / 12), test_macro_f1=0.4 + 0.02 * i,
                       queried_per_class={c: int(rng.integers(1, 9)) for c in CLASSES}) for i in range(7)]
-        return dict(curve=curve, rounds=6, query_size=20, initial_labelled=80, n_labelled=200)
-    if s in ("selftrain", "st_cwl"):
+        return dict(curve=curve, rounds=6, query_size=20, initial_labelled=int(400 * budget), n_labelled=int(800 * budget))
+    if cond in ("selftrain", "st_cwl"):
         rounds = [dict(test_macro_f1=0.5)] + [dict(n_pseudo=30 * i, pseudo_acc=0.9, test_macro_f1=0.5 + 0.01 * i,
                                                    pseudo_f1_per_class={c: 0.8 for c in CLASSES}) for i in (1, 2)]
         return dict(rounds=rounds, selected_iteration=1)
@@ -107,7 +111,7 @@ def results(tmp_path_factory):
     root = tmp_path_factory.mktemp("e2e")
     res, seeds, cache = (str(root / n) for n in ("main", "seed_noise", "cache"))
     rng, ext = np.random.default_rng(0), external_sets()
-    conditions = {MODELS[0]: stats.FULL_CONDITIONS + BUDGET_STRATEGIES, MODELS[1]: stats.FULL_CONDITIONS}
+    conditions = {MODELS[0]: stats.CONDITIONS, MODELS[1]: stats.FULL_CONDITIONS}
     write_results(res, conditions, rng, lambda s: ACC.get(s, 0.55), ext)
     for seed, acc in zip(EXTRA_TRAIN_SEEDS, (0.49, 0.50, 0.51)):
         write_results(os.path.join(seeds, f"seed{seed}"), {m: ["baseline"] for m in MODELS}, rng, lambda s: acc, ext)
@@ -123,8 +127,8 @@ def results(tmp_path_factory):
     write_process_config(res, cfg, dict(sd_config=dict(lora_rank=16, train_steps=4000)))
     mp = pytest.MonkeyPatch()
     try:
-        # 700 resamples: the smallest bootstrap p (1/700) stays below 0.05 after Holm in a family of 32
-        yield dict(run_analysis(mp, res, seeds, cache, 700), res=res, seeds=seeds, cache=cache)
+        # 1000 resamples: the smallest bootstrap p (1/1000) stays below 0.05 after Holm in a family of 45
+        yield dict(run_analysis(mp, res, seeds, cache, 1000), res=res, seeds=seeds, cache=cache)
     finally:
         mp.undo()
 
@@ -161,7 +165,12 @@ def test_conditions_outside_the_protocol_are_described_and_never_tested(results)
     V = results["values"]
     assert "DIF_EFF_MF1" in V and "DSD_EFF_MF1" in V and "DSD_CNX_MF1" in V       # both are in the descriptive tables
     assert "CMP_DSDvsBASE_EFF" in V and "CMP_DIFvsBASE_EFF" not in V and "ECMP_ISIC2019_DIF_EFF" not in V
-    assert set(results["shift"].strategy) >= outside | {"diffusion_sd", "sup50"}  # macro-F1 under the three priors
+    assert set(results["shift"].strategy) >= outside | {"diffusion_sd", "sup_b50"}  # macro-F1 under the three priors
+    # the label-budget conditions outside the protocol: in the descriptive tables at every budget, in no test
+    extra = {f"{s}_b{p}" for s in ("fixmatch", "st_cwl", "al_lc", "al_cwl") for p in (10, 25, 50)}
+    assert extra <= set(runs.strategy) and extra <= set(results["shift"].strategy)
+    assert not extra & (set(i.strategy) | set(i.reference) | set(e.strategy) | set(e.reference))
+    assert "FXM_B50_EFF_MF1" in V and "CMP_FXM_B50vsSUP_B50_EFF" not in V and "CMP_FDA_B50vsSUP_B50_EFF" in V
 
 
 def test_values_sentences_figures_and_supplement_name_diffusion_sd(results):
@@ -177,9 +186,15 @@ def test_values_sentences_figures_and_supplement_name_diffusion_sd(results):
     assert V["TXT_DSDvsBASE"].startswith("Stable Diffusion augmentation improved macro-F1 significantly over standard "
                                          "training for 2 of 2 architectures")
     assert V["TXT_TOP_FULL"] == "Stable Diffusion augmentation" and V["TXT_TOP_FULL_SIG"] == "2 of 2"
-    assert V["N_CMP_FULL"] == "16" and V["N_CMP_ISIC2019"] == "16" and V["N_COUNT_ISIC2019"] == "2"
+    assert V["N_CMP_FULL"] == "16" and V["N_CMP_ISIC2019"] == "16"
+    # the count is the one of the table: the two diffusion_sd comparisons, and whichever of the small real gains
+    # of this made-up folder (0.55 against 0.50) pass the rule with these random draws
+    e1 = results["external"][results["external"].family == "E1"]
+    assert e1[e1.strategy == "diffusion_sd"].meaningful.all() and len(e1[e1.strategy == "diffusion_sd"]) == 2
+    assert V["N_COUNT_ISIC2019"] == str(int(e1.meaningful.sum())) and int(V["N_COUNT_ISIC2019"]) >= 2
     assert V["N_ANALYSIS_GAPS"] == "0" and V["N_PROCESSES"] == "1"
-    for fig in ("effects_full", "effects_budget", "per_class_f1", "external", "synthetic_examples", "roc"):
+    for fig in ("effects_full", "effects_budget", "per_class_f1", "external", "synthetic_examples", "roc",
+                "active_learning", "self_training"):
         assert os.path.getsize(os.path.join(out, f"fig_{fig}.png")) > 0, fig
     doc = Document(os.path.join(out, "Supplementary_Material.docx"))
     heads = [p.text for p in doc.paragraphs]
@@ -203,10 +218,13 @@ def test_label_budget_comparisons_are_made_on_every_external_set(results):
     want = {"EB1", "EB1-em", "EB1-BCN", "EB1-BCN-em", "EB1-MSK", "EB1-MSK-em", "EB2", "EB3", "EB3-em"}
     assert set(budget.family) == want and set(e[e.regime == "full"].family) == {f.replace("EB", "E") for f in want}
     pairs = [f"{s} vs {r}" for s, r in stats.BUDGET_FAMILY]
-    for fam, g in budget.groupby("family"):
-        assert list(g.strategy + " vs " + g.reference) == pairs, fam     # the 9 comparisons of F2
-        assert set(g.model) == {MODELS[0]} and set(g.family_size) == {27} and not g.pre_registered.any()
-        assert g.p_boot_holm.values == pytest.approx(stats.holm(g.p_boot.values, 27))
+    for fam, g in budget.groupby("family"):                   # a family is an external set, never a budget
+        assert list(g.strategy + " vs " + g.reference) == pairs, fam     # the comparisons of F2: 5 at each budget
+        assert g.groupby("label_budget").size().to_dict() == {b: 5 for b in DEFAULT_LABEL_BUDGETS}, fam
+        assert set(g.model) == {MODELS[0]} and set(g.family_size) == {45} and not g.pre_registered.any()
+        assert g.p_boot_holm.values == pytest.approx(stats.holm(g.p_boot.values, 45))
+        for r in g.itertuples():                              # each against the reference of the same budget
+            assert parse_run_name(r.strategy)[1] == parse_run_name(r.reference)[1] == r.label_budget
     assert set(budget[budget.family == "EB2"].metric) == {"mel_auc"} and set(budget[budget.family == "EB1"].metric) == {"macro_f1"}
     unit = budget.groupby("family").bootstrap_unit.first()
     assert unit["EB1"] == "lesion+image" and unit["EB2"] == "image" and unit["EB3"] == "image"
@@ -215,20 +233,98 @@ def test_label_budget_comparisons_are_made_on_every_external_set(results):
     for key, g in budget.groupby(["dataset", "site", "adjustment"]):
         ref = full[(full.dataset == key[0]) & (full.site == key[1]) & (full.adjustment == key[2]) & (full.model == MODELS[0])]
         assert g.floor.notna().all() and set(g.floor) == set(ref.floor), key
-    # st_cwl (0.85) against sup50 (0.45) and against selftrain (0.55): two different comparisons, both found
-    for ref, key in (("sup50", "STCvsSUP"), ("selftrain", "STCvsST")):
-        rows = budget[(budget.strategy == "st_cwl") & (budget.reference == ref) & budget.family.isin(["EB1", "EB2", "EB3"])]
-        assert len(rows) == 3 and (rows.delta > 0).all() and rows[rows.family != "EB2"].meaningful.all()
+    # fixmatch_da at 10 % (0.90) against sup at 10 % (0.55): a gain. The two semi-supervised conditions at 50 %
+    # (0.55) against sup at 50 % (0.90): losses. Each is found only because the reference is the one of its budget.
+    main = budget[budget.family.isin(["EB1", "EB2", "EB3"])]
+    for strategy, ref, key, sign in (("fixmatch_da_b10", "sup_b10", "FDA_B10vsSUP_B10", 1),
+                                     ("selftrain_b50", "sup_b50", "ST_B50vsSUP_B50", -1),
+                                     ("fixmatch_da_b50", "sup_b50", "FDA_B50vsSUP_B50", -1)):
+        rows = main[main.strategy == strategy]
+        assert len(rows) == 3 and set(rows.reference) == {ref} and (sign * rows.delta > 0).all()
+        assert rows[rows.family != "EB2"].meaningful.all()
         for cell in ("ISIC2019", "DERM7PT", "ISIC2019_BCN_EM"):
             assert V[f"ECMP_BUDGET_{cell}_{key}_EFF"].split("\n")[0].endswith("*"), (cell, key)
         assert f"ECMP_BUDGET_PH2_{key}_EFF" in V and f"ECMP_BUDGET_PH2_{key}_EFF_PBS" in V
-    assert V["N_CMP_BUDGET_ISIC2019"] == "9" and V["N_COUNT_BUDGET_ISIC2019"] == "2" and V["BOOT_UNIT_BUDGET_PH2"] == "image"
-    assert "ECMP_BUDGET_ISIC2019_STCvsSUP_CNX" not in V                  # a backbone without label-budget runs
+    rest = main[~main.strategy.isin(["fixmatch_da_b10", "selftrain_b50", "fixmatch_da_b50"]) & (main.family != "EB2")]
+    assert len(rest) == 24 and not rest.meaningful.any()     # 0.55 against 0.55 at every budget: nothing counts
+    assert V["N_CMP_BUDGET_ISIC2019"] == "15" and V["N_COUNT_BUDGET_ISIC2019"] == "3" and V["BOOT_UNIT_BUDGET_PH2"] == "image"
+    assert "ECMP_BUDGET_ISIC2019_FDA_B10vsSUP_B10_CNX" not in V          # a backbone without label-budget runs
     doc = Document(os.path.join(results["out"], "Supplementary_Material.docx"))
     s7 = next(t for t in doc.tables if [c.text for c in t.rows[0].cells][:2] == ["Family", "Set"])
-    assert [c.text for c in s7.rows[0].cells][6:8] == ["Condition", "Reference"]
+    head = [c.text for c in s7.rows[0].cells]
+    assert head[6:8] == ["Condition", "Reference"] and head[-1] == "Label budget"
     rows = [[c.text for c in row.cells] for row in s7.rows[1:]]
-    assert sum(r[0] == "EB2" for r in rows) == 9 and ["Self-training + CWL", "Self-training"] in [r[6:8] for r in rows if r[0] == "EB3"]
+    assert sum(r[0] == "EB2" for r in rows) == 15
+    assert ["Self-training (50%)", "Supervised (50%)", "50%"] in [r[6:8] + r[-1:] for r in rows if r[0] == "EB3"]
+    assert ["AL: BALD (10%)", "Random sampling (10%)", "10%"] in [r[6:8] + r[-1:] for r in rows if r[0] == "EB1"]
+    assert {r[-1] for r in rows if r[0] == "E1"} == {"–"}                # a full-label comparison has no budget
+
+
+def test_internal_label_budget_family_holds_every_budget_with_its_own_reference(results):
+    i, V = results["internal"], results["values"]
+    f2 = i[i.family == "F2"]
+    assert list(zip(f2.strategy, f2.reference)) == stats.BUDGET_FAMILY and set(f2.model) == {MODELS[0]}
+    assert set(f2.family_size) == {45} and f2.groupby("label_budget").size().to_dict() == {b: 5 for b in DEFAULT_LABEL_BUDGETS}
+    assert f2.p_boot_holm.values == pytest.approx(stats.holm(f2.p_boot.values, 45))      # one family over the budgets
+    assert set(f2.reference) == {f"{r}_b{p}" for r in ("sup", "random") for p in (10, 25, 50)}
+    counted = f2[f2.meaningful].set_index("strategy").delta
+    assert set(counted.index) == {"fixmatch_da_b10", "selftrain_b50", "fixmatch_da_b50"}
+    assert counted["fixmatch_da_b10"] > 0.1 and counted["selftrain_b50"] < -0.1 and counted["fixmatch_da_b50"] < -0.1
+    assert i[i.family == "F1"].label_budget.isna().all()
+    # values.json: a label-budget run has the key of its condition and its budget
+    assert V["LABEL_BUDGETS"] == "10%, 25%, 50%" and V["N_CMP_BUDGET"] == "15" and V["N_CMP_FULL"] == "16"
+    assert V["CMP_FDA_B10vsSUP_B10_EFF"].split("\n")[0].endswith("*")
+    assert not V["CMP_FDA_B25vsSUP_B25_EFF"].split("\n")[0].endswith("*")
+    for key in ("SUP_B10_EFF_MF1", "ALB_B25_EFF_MF1", "FDA_B50_MEAN_MF1", "RANK_ALB_B10", "RANK_SUP_B50", "PCF1_ST_B25_MEL",
+                "MINSHARE_ALB_B50", "MINSHARE_RND_B10", "AL_ROUNDS_B10", "AL_QUERY_B25", "AL_INIT_N_B50", "AL_FINAL_N_B50",
+                "ST_NPSEUDO_IT1_B10", "ST_SEL_ITER_MEDIAN_B25", "ST_SEL_ITER_RANGE_B50", "EXT_ISIC2019_ALS_B10_MF1",
+                "PS_ISIC2019_ALL_EM_SUP_B25_EFF", "TXT_FDA_B10vsSUP_B10", "TXT_ALB_B50vsRND_B50", "TXT_FAM_SEMI_B10",
+                "TXT_FAM_AL_B25", "TXT_FAM_AL_B50", "TXT_ABS_BUDGET_B10", "TXT_ABS_BUDGET_B50", "TXT_TOP_BUDGET_B25"):
+        assert key in V, key
+    assert V["AL_INIT_N_B10"] == "40" and V["AL_FINAL_N_B50"] == "400" and V["AL_ROUNDS_B25"] == "6"
+    assert V["TXT_FDA_B10vsSUP_B10"].startswith("FixMatch with distribution alignment improved macro-F1 significantly "
+                                                "over supervised training on the same 10% of the labels for 1 of 1")
+    assert V["TXT_ST_B50vsSUP_B50"].startswith("Self-training reduced macro-F1 significantly relative to supervised "
+                                               "training on the same 50% of the labels")
+    assert "random sampling at the 25% budget" in V["TXT_FAM_AL_B25"] and V["TXT_ABS_BUDGET_B10"].startswith("With 10% of the labels")
+    assert not any(k in V for k in ("AL_ROUNDS", "ST_SEL_ITER_MEDIAN", "TXT_ABS_BUDGET", "CMP_STvsSUP_EFF"))   # no key without a budget
+    doc = Document(os.path.join(results["out"], "Supplementary_Material.docx"))
+    table = lambda first, second: next(t for t in doc.tables if [c.text for c in t.rows[0].cells][:2] == [first, second])
+    s1 = {row.cells[1].text for row in table("Model", "Condition").rows[1:]}
+    assert {"Supervised (10%)", "AL: BALD (25%)", "FixMatch + distr. alignment (50%)", "FixMatch (50%)", "Baseline"} <= s1
+    s3 = table("Family", "Model")
+    assert [c.text for c in s3.rows[0].cells][-1] == "Label budget"
+    rows = [[c.text for c in row.cells] for row in s3.rows[1:]]
+    assert [r[2:4] + r[8:9] + r[-1:] for r in rows if r[0] == "F2"][:2] == [
+        ["Self-training (10%)", "Supervised (10%)", "no", "10%"],
+        ["FixMatch + distr. alignment (10%)", "Supervised (10%)", "yes", "10%"]]
+    assert sum(r[0] == "F2" for r in rows) == 15 and {r[-1] for r in rows if r[0] == "F1"} == {"–"}
+
+
+def test_a_label_budget_file_without_its_budget_is_named_and_left_out(results, monkeypatch, tmp_path, capsys):
+    """A results folder written before the budgets existed (sup50.json, selftrain.json): the analysis cannot
+    know the budget of such a file. It says so and tests nothing with it."""
+    import shutil
+    res = str(tmp_path / "main")
+    shutil.copytree(results["res"], res, ignore=shutil.ignore_patterns("analysis", "*_b10.*", "*_b25.*"))
+    for k in range(N_FOLDS):
+        d = os.path.join(res, f"fold{k}", MODELS[0])
+        for old in ("sup50", "selftrain"):
+            shutil.copyfile(os.path.join(d, "sup_b50.npz"), os.path.join(d, old + ".npz"))
+            info = json.load(open(os.path.join(d, "sup_b50.json")))
+            json.dump(dict(info, strategy=old), open(os.path.join(d, old + ".json"), "w"))
+    r = run_analysis(monkeypatch, res, results["seeds"], str(tmp_path / "no_cache"), 40)
+    printed = capsys.readouterr().out
+    assert "a label-budget condition whose file name has no budget): selftrain, sup50" in printed
+    i, e = r["internal"], r["external"]
+    assert not {"sup50", "selftrain"} & (set(i.strategy) | set(i.reference) | set(e.strategy) | set(e.reference))
+    assert not {"sup50", "selftrain"} & set(r["shift"].strategy)
+    # only the 50 % budget is in this folder: its 5 comparisons are made, the family keeps its size, the gap is named
+    f2 = i[i.family == "F2"]
+    assert len(f2) == 5 and set(f2.label_budget) == {0.50} and set(f2.family_size) == {45}
+    assert f2.p_boot_holm.values == pytest.approx(stats.holm(f2.p_boot.values, 45))
+    assert "family F2: 5 of 15 comparisons (runs or external predictions are missing)" in r["gaps"]
+    assert r["values"]["LABEL_BUDGETS"] == "50%"
 
 
 def test_without_diffusion_sd_results_the_gap_is_named_and_diffusion_does_not_take_its_place(results, monkeypatch, tmp_path):

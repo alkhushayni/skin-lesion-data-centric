@@ -156,3 +156,35 @@ def test_load_external_adds_derm7pt_from_the_environment_and_writes_the_full_rec
     for col in ("image_id", "dx", "label", "path", "cluster_id"):        # what run_experiments.py and strategies.py use
         assert col in ext["derm7pt"][0].columns and col in ext["isic2019"][0].columns
     assert np.asarray(ext["derm7pt"][0].label).dtype.kind == "i"
+
+
+def test_derm7pt_folder_comes_from_the_configuration_and_else_from_the_environment(tmp_path, monkeypatch):
+    make_derm7pt(tmp_path / "d7")
+    cfg = Config()
+    assert cfg.derm7pt_dir == ""                                         # default: the environment variable decides
+    cfg.isic2019_dir, cfg.ph2_dir, cfg.image_size = "", "", 16
+    cfg.cache_dir, cfg.out_dir = str(tmp_path / "cache"), str(tmp_path / "out")
+    monkeypatch.delenv("DERM7PT_DIR", raising=False)
+    assert external.derm7pt_dir(cfg) == "" and load_external(cfg, set()) == {}
+    cfg.derm7pt_dir = str(tmp_path / "d7")                               # what --derm7pt-dir sets
+    ext = load_external(cfg, set())
+    assert set(ext) == {"derm7pt"} and len(ext["derm7pt"][0]) == 18
+    monkeypatch.setenv("DERM7PT_DIR", str(tmp_path / "elsewhere"))       # the configuration wins
+    assert external.derm7pt_dir(cfg) == cfg.derm7pt_dir and set(load_external(cfg, set())) == {"derm7pt"}
+    cfg.derm7pt_dir = ""
+    assert external.derm7pt_dir(cfg) == str(tmp_path / "elsewhere")
+
+
+def test_runner_option_derm7pt_dir_falls_back_to_the_environment_variable(monkeypatch):
+    import sys
+    import run_experiments
+    base = ["run_experiments.py", "--device", "cpu"]
+    monkeypatch.setenv("DERM7PT_DIR", "env/Derm7pt")
+    monkeypatch.setattr(sys, "argv", base + ["--derm7pt-dir", "cli/Derm7pt"])
+    assert run_experiments.parse()[0].derm7pt_dir == "cli/Derm7pt"       # the option wins
+    monkeypatch.setattr(sys, "argv", base)
+    assert run_experiments.parse()[0].derm7pt_dir == "env/Derm7pt"       # no option: the environment variable, as before
+    monkeypatch.delenv("DERM7PT_DIR")
+    assert run_experiments.parse()[0].derm7pt_dir == ""                  # neither: Derm7pt is not evaluated
+    monkeypatch.setattr(sys, "argv", base + ["--set", "derm7pt_dir=set/Derm7pt"])
+    assert run_experiments.parse()[0].derm7pt_dir == "set/Derm7pt"

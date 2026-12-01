@@ -1,5 +1,6 @@
 """Per-process configuration files and selected hyper-parameters (the statistics are in test_stats.py)."""
 import glob
+import json
 import os
 import re
 import subprocess
@@ -40,11 +41,34 @@ def test_two_processes_keep_two_configuration_files(tmp_path):
         assert r["config"]["max_epochs"] == 40 and r["budget_models"] == Config().budget_models
     assert not os.path.exists(tmp_path / "config.json")
     assert config_differences(recs) == {}                     # models and folds may differ between processes
+    for r in recs:                                            # the label budgets of the process are in its record
+        assert r["label_budget"] == r["config"]["label_budget"] == [0.10, 0.25, 0.50]
+
+
+def test_label_budgets_and_data_folders_may_differ_between_processes(tmp_path):
+    """One process per label budget, each with its own Derm7pt path: no protocol setting differs."""
+    for sub, budgets, d7 in (("a", [0.10], "/data/a/Derm7pt"), ("b", [0.25, 0.50], "/data/b/Derm7pt")):
+        cfg = Config()
+        cfg.label_budget, cfg.derm7pt_dir = budgets, d7
+        write_process_config(str(tmp_path), cfg)
+        os.rename(glob.glob(str(tmp_path / "config_*.json"))[0], str(tmp_path / f"{sub}.json"))
+    recs = [dict(json.load(open(tmp_path / f"{s}.json")), _file=f"{s}.json") for s in ("a", "b")]
+    assert config_differences(recs) == {}
+    rows = runinfo.process_config_table(recs)
+    assert dict(record="a.json", setting="label_budget", value="0.1") in rows
+    assert dict(record="b.json", setting="label_budget", value="0.25, 0.5") in rows
+    recs[1]["config"]["al_rounds"] = 5                        # a protocol setting does count
+    assert list(config_differences(recs)) == ["al_rounds"]
 
 
 def test_the_derm7pt_folder_is_part_of_the_record(tmp_path, monkeypatch):
-    """external.py reads the folder from DERM7PT_DIR while Config has no field for it: the record names it."""
+    """The record names the Derm7pt folder that is used: cfg.derm7pt_dir (--derm7pt-dir), else DERM7PT_DIR."""
+    cfg = Config()
+    cfg.derm7pt_dir = "cli/Derm7pt"
     monkeypatch.setenv("DERM7PT_DIR", "data/Derm7pt")
+    write_process_config(str(tmp_path / "option"), cfg)
+    rec = read_process_configs(str(tmp_path / "option"))[0]
+    assert rec["derm7pt_dir"] == rec["config"]["derm7pt_dir"] == "cli/Derm7pt"
     write_process_config(str(tmp_path / "with"), Config())
     monkeypatch.delenv("DERM7PT_DIR")
     write_process_config(str(tmp_path / "without"), Config())
