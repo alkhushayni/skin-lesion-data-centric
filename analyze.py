@@ -34,7 +34,7 @@ from config import CLASSES, MODELS, BUDGET_STRATEGIES, EXTRA_TRAIN_SEEDS
 from metrics import compute_metrics, binary_melanoma_metrics, confusion
 from models import DISPLAY_NAMES
 from runinfo import read_process_configs, config_differences, process_config_table
-from stats import (BUDGET_FAMILY, CONDITIONS, EXTERNAL_METRIC, EXTERNAL_REGIMES, FULL_CONDITIONS, FULL_FAMILY,
+from stats import (BUDGET_FAMILY, CONDITIONS, EXTERNAL_METRIC, FULL_CONDITIONS, FULL_FAMILY,
                    PAIRED_ADJUSTMENTS, REFERENCES, compare_external, compare_internal, decide, external_views,
                    family_id, gaps, prior_shift_tables, scope_key, statistic, view_statistic, write_comparisons)
 
