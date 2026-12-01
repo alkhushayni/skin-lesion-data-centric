@@ -2,7 +2,11 @@
 
 Paired comparisons
     internal: pooled out-of-fold predictions of the 5 folds (families F1 full-label, F2 label-budget);
-    external: mean class probabilities of the 5 fold models (E1 ISIC 2019, E2 PH2; Amendment 1: E3 Derm7pt).
+    external: mean class probabilities of the 5 fold models. Full-label comparisons (the 8 of F1): E1
+              ISIC 2019, E2 PH2; Amendment 1: E3 Derm7pt. Label-budget comparisons (the 9 of F2, Amendment 1):
+              EB1 ISIC 2019, EB2 PH2, EB3 Derm7pt.
+    The synthetic-image condition of the full-label families is `diffusion_sd` (Deviation 1 of the plan: it
+    takes the place of `diffusion`, see REPLACED below); every other full-label condition is unchanged.
     Each comparison: delta of the statistic, paired bootstrap (2000 resamples) clustered by lesion wherever a
     lesion_id exists and by image otherwise (column `bootstrap_unit` says which), 95 % percentile interval,
     two-sided bootstrap p, exact McNemar test, Holm within the family, and the column `meaningful`
@@ -30,16 +34,28 @@ import pandas as pd
 from scipy.stats import binomtest
 from sklearn.metrics import roc_auc_score
 
-from config import CLASSES, DEFAULT_BUDGET_MODELS, DEFAULT_FULL_STRATEGIES, DEFAULT_MODELS
+from config import (BUDGET_STRATEGIES, CLASSES, DEFAULT_BUDGET_MODELS, DEFAULT_FULL_STRATEGIES, DEFAULT_MODELS,
+                    FULL_STRATEGIES)
 
 C = len(CLASSES)
 MEL = CLASSES.index("mel")
 ALPHA = 0.05
 N_BOOT = 2000
 
+# ------------------------------------------------------------------ conditions
+# Deviation 1 of ANALYSIS_PLAN.md (section 10): `diffusion_sd` (Stable Diffusion 1.5 + LoRA per training fold)
+# takes the place of `diffusion` (DDPM trained from scratch) in the full-label families, which keep their 8
+# conditions. The replacement is made here, so the families are the same whether config.py already lists
+# `diffusion_sd` among the protocol conditions or still lists `diffusion`.
+REPLACED = {"diffusion": "diffusion_sd"}
+PROTOCOL_FULL = list(dict.fromkeys(REPLACED.get(s, s) for s in DEFAULT_FULL_STRATEGIES))
+# Every condition the tables know, protocol conditions first. A full-label condition outside the protocol
+# (dcgan, balanced_softmax, diffusion) is described but never tested.
+FULL_CONDITIONS = PROTOCOL_FULL + [s for s in FULL_STRATEGIES if s not in PROTOCOL_FULL]
+CONDITIONS = FULL_CONDITIONS + [s for s in BUDGET_STRATEGIES if s not in FULL_CONDITIONS]
+
 # ------------------------------------------------------------------ families (fixed, ANALYSIS_PLAN.md section 6)
-# A condition outside the protocol (dcgan, balanced_softmax) is described but never tested.
-FULL_FAMILY = [(s, "baseline") for s in DEFAULT_FULL_STRATEGIES if s != "baseline"]
+FULL_FAMILY = [(s, "baseline") for s in PROTOCOL_FULL if s != "baseline"]
 BUDGET_FAMILY = [("selftrain", "sup50"), ("st_cwl", "sup50"), ("fixmatch", "sup50"), ("al_lc", "random"),
                  ("al_entropy", "random"), ("al_bald", "random"), ("al_coreset", "random"), ("al_cwl", "al_lc"),
                  ("st_cwl", "selftrain")]
@@ -60,13 +76,32 @@ PLAN_FAMILIES = {
     "E2": dict(name="external PH2", data="ph2", pairs=FULL_FAMILY, metric="mel_auc",
                size=len(FULL_FAMILY) * len(DEFAULT_MODELS)),
 }
-EXTERNAL_SIZE = len(FULL_FAMILY) * len(DEFAULT_MODELS)              # every external family: 8 comparisons x 4
+# The comparisons made on an external set. full: the 8 of F1 on every backbone (families E...); budget
+# (Amendment 1, A1.7): the 9 of F2 on the label-budget backbones (families EB...).
+EXTERNAL_REGIMES = {
+    "full": dict(prefix="E", pairs=FULL_FAMILY, size=len(FULL_FAMILY) * len(DEFAULT_MODELS)),
+    "budget": dict(prefix="EB", pairs=BUDGET_FAMILY, size=len(BUDGET_FAMILY) * len(DEFAULT_BUDGET_MODELS)),
+}
+EXTERNAL_SIZE = EXTERNAL_REGIMES["full"]["size"]                    # 8 comparisons x 4 backbones
+REFERENCES = sorted({ref for _, ref in FULL_FAMILY + BUDGET_FAMILY})
 
 
-def family_id(dataset, site="all", adjustment="raw"):
+def family_id(dataset, site="all", adjustment="raw", regime="full"):
     """E1, E2 (pre-registered), E3 (Derm7pt) for a whole set as predicted; E1-BCN, E1-em, E1-MSK-em, ... for
-    the per-site and prior-adapted families of Amendment 1."""
-    return EXTERNAL_ID[dataset] + ("" if site == "all" else f"-{site}") + ("" if adjustment == "raw" else f"-{adjustment}")
+    the per-site and prior-adapted families of Amendment 1; EB1, EB2, EB3, EB1-BCN, ... for the label-budget
+    comparisons on the same sets (regime='budget')."""
+    return (EXTERNAL_REGIMES[regime]["prefix"] + EXTERNAL_ID[dataset][1:] + ("" if site == "all" else f"-{site}")
+            + ("" if adjustment == "raw" else f"-{adjustment}"))
+
+
+def family_regime(family):
+    """'budget' for the label-budget families (F2 and EB...), 'full' for the others."""
+    return "budget" if family == "F2" or family.startswith("EB") else "full"
+
+
+def family_pairs(family):
+    """The (condition, reference) pairs of a family."""
+    return PLAN_FAMILIES[family]["pairs"] if family in PLAN_FAMILIES else EXTERNAL_REGIMES[family_regime(family)]["pairs"]
 
 
 def scope_key(dataset, site="all", adjustment="raw"):
@@ -168,7 +203,8 @@ def meaningful(delta, p_holm, floor):
 
 
 def family_size(family):
-    return PLAN_FAMILIES[family]["size"] if family in PLAN_FAMILIES else EXTERNAL_SIZE
+    """The fixed size of a family: its pairs x the backbones of the protocol (32 or 27)."""
+    return PLAN_FAMILIES[family]["size"] if family in PLAN_FAMILIES else EXTERNAL_REGIMES[family_regime(family)]["size"]
 
 
 def decide(cdf, floors):
@@ -190,14 +226,14 @@ def decide(cdf, floors):
 
 def gaps(cdf, n_backbones):
     """What a decided comparison table lacks: one line per family with fewer comparisons than its pairs x
-    the backbones that were run (n_backbones: {family: number}, 'default' for the others), or with
-    comparisons that have no seed-noise floor (nothing in them can be meaningful)."""
+    the backbones that were run (n_backbones: {'default': backbones, 'budget': label-budget backbones}), or
+    with comparisons that have no seed-noise floor (nothing in them can be meaningful)."""
     notes = []
     if cdf is None or cdf.empty:
         return notes
     for fam, g in cdf.groupby("family", sort=False):
-        pairs = PLAN_FAMILIES[fam]["pairs"] if fam in PLAN_FAMILIES else FULL_FAMILY
-        want = len(pairs) * n_backbones.get(fam, n_backbones["default"])
+        n = n_backbones.get("budget", n_backbones["default"]) if family_regime(fam) == "budget" else n_backbones["default"]
+        want = len(family_pairs(fam)) * n
         if len(g) < want:
             notes.append(f"family {fam}: {len(g)} of {want} comparisons (runs or external predictions are missing)")
         no_floor = sorted(set(g[g.floor.isna()].model))
@@ -278,7 +314,8 @@ def view_statistic(dataset, view):
 
 
 # ------------------------------------------------------------------ the comparison tables
-ID_COLS = ["family", "pre_registered", "dataset", "site", "adjustment", "metric", "model", "strategy", "reference"]
+ID_COLS = ["family", "regime", "pre_registered", "dataset", "site", "adjustment", "metric", "model", "strategy",
+           "reference"]
 
 
 def _seed(*parts):
@@ -296,34 +333,39 @@ def compare_internal(get_pooled, complete, models, budget_models, B=N_BOOT):
                     continue
                 a, b = get_pooled(m, s), get_pooled(m, ref)
                 if a is not None and b is not None:
-                    rows.append(dict(family=fam, pre_registered=True, dataset="ham10000", site="all",
-                                     adjustment="raw", metric="macro_f1", model=m, strategy=s, reference=ref,
+                    rows.append(dict(family=fam, regime=family_regime(fam), pre_registered=True, dataset="ham10000",
+                                     site="all", adjustment="raw", metric="macro_f1", model=m, strategy=s, reference=ref,
                                      floor_scope="internal", **paired_test(a, b, B, _seed(m, s, ref))))
     return pd.DataFrame(rows)
 
 
-def compare_external(get_views, models, B=N_BOOT):
-    """External families: the 8 comparisons of F1 on every external set (E1, E2, E3), and, for the
-    multi-class sets, again per site and after EM prior adaptation (Amendment 1).
+def compare_external(get_views, models, B=N_BOOT, budget_models=()):
+    """External families on every external set: the 8 comparisons of F1 for `models` (E1, E2, E3) and the 9
+    comparisons of F2 for `budget_models` (EB1, EB2, EB3); for the multi-class sets again per site and after
+    EM prior adaptation (Amendment 1). The seed-noise floor of a comparison is that of its set, site and
+    adjustment (the baseline over the extra seeds), for both regimes.
     get_views(dataset, model, strategy) -> external_views(...) of the 5-fold ensemble, or None."""
     rows = []
-    for dataset, metric in EXTERNAL_METRIC.items():
-        for m in models:
-            ref_views = get_views(dataset, m, "baseline")
-            for s, ref in FULL_FAMILY:
-                views = get_views(dataset, m, s)
-                if views is None or ref_views is None:
-                    continue
-                for (site, how), a in views.items():
-                    if how not in PAIRED_ADJUSTMENTS or (site, how) not in ref_views:
+    for regime, ms in (("full", models), ("budget", budget_models)):
+        for dataset, metric in EXTERNAL_METRIC.items():
+            for m in ms:
+                refs = {}                                  # the views of the references of this set and backbone
+                for s, ref in EXTERNAL_REGIMES[regime]["pairs"]:
+                    if ref not in refs:
+                        refs[ref] = get_views(dataset, m, ref)
+                    views, ref_views = get_views(dataset, m, s), refs[ref]
+                    if views is None or ref_views is None:
                         continue
-                    plain = (site, how) == ("all", "raw")
-                    seed = _seed(dataset, m, s, ref) if plain else _seed(dataset, site, how, m, s, ref)
-                    fam = family_id(dataset, site, how)
-                    rows.append(dict(family=fam, pre_registered=fam in PLAN_FAMILIES, dataset=dataset, site=site,
-                                     adjustment=how, metric=metric, model=m, strategy=s, reference=ref,
-                                     floor_scope=scope_key(dataset, site, how),
-                                     **paired_test(a, ref_views[(site, how)], B, seed, metric, a["classes"])))
+                    for (site, how), a in views.items():
+                        if how not in PAIRED_ADJUSTMENTS or (site, how) not in ref_views:
+                            continue
+                        plain = (site, how) == ("all", "raw")
+                        seed = _seed(dataset, m, s, ref) if plain else _seed(dataset, site, how, m, s, ref)
+                        fam = family_id(dataset, site, how, regime)
+                        rows.append(dict(family=fam, regime=regime, pre_registered=fam in PLAN_FAMILIES,
+                                         dataset=dataset, site=site, adjustment=how, metric=metric, model=m,
+                                         strategy=s, reference=ref, floor_scope=scope_key(dataset, site, how),
+                                         **paired_test(a, ref_views[(site, how)], B, seed, metric, a["classes"])))
     return pd.DataFrame(rows)
 
 

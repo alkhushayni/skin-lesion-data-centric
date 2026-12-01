@@ -322,4 +322,45 @@ as further gains or losses.
 - All tables of the supplement are generated from the saved predictions and from the configuration
   records of all processes (section 9); the paired comparisons are written to
   `comparisons_internal.csv` (F1, F2) and `comparisons_external.csv` (E1, E2, E3 and the families of
-  A1.5).
+  A1.5 and A1.7).
+
+### A1.7 Label-budget comparisons on the external sets
+
+The label-budget conditions predict the external sets like the full-label conditions do. Their
+comparisons are tested there too, as families of their own:
+
+| Family | Comparisons | Backbones | Size |
+|---|---|---|---|
+| EB1 external label-budget, ISIC 2019 | the 9 comparisons of F2, Delta macro-F1 on the ISIC 2019 non-HAM images | 3 | 27 |
+| EB2 external label-budget, PH2 | the 9 comparisons of F2, Delta melanoma AUC (melanoma vs nevus) on PH2 | 3 | 27 |
+| EB3 external label-budget, Derm7pt | the 9 comparisons of F2, Delta macro-F1 on the mapped Derm7pt images | 3 | 27 |
+
+Each condition and each reference is the mean of the class probabilities of its 5 fold models at the
+final 50 % budget. The bootstrap is that of the set (E1, E2, E3), Holm is applied within each family
+at its fixed size, and the decision rule of section 7 applies. The seed-noise floor is the one of the
+same set (the `baseline` with full labels over the 3 extra seeds), in the same way as F2 uses the
+internal floor of F1: no label-budget condition is trained with extra seeds.
+
+EB1, EB2 and EB3 are a check of transfer of F2, as E1, E2 and E3 are of F1: they are reported next to
+F2 and never replace it.
+
+Sensitivity families, as in A1.5 and with the same standing (reported in full, not counted as further
+gains or losses), each the 9 comparisons of F2 on 3 backbones (27) with the floor of the same set,
+site and adjustment:
+
+| Family | Set, site, probabilities | Size |
+|---|---|---|
+| EB1-em | ISIC 2019, all sites, EM-adapted | 27 |
+| EB1-BCN, EB1-MSK | ISIC 2019, one site, raw | 27 each |
+| EB1-BCN-em, EB1-MSK-em | ISIC 2019, one site, EM-adapted | 27 each |
+| EB3-em | Derm7pt, EM-adapted | 27 |
+
+### A1.8 Conditions of the full-label families of this amendment
+
+E3 and the families of A1.5 are "the 8 comparisons of F1". Where a deviation recorded in this file
+replaces a condition of F1, they follow it. Deviation 1 (section 10, written with the code of that
+condition on the day of this amendment and before any real experiment) puts `diffusion_sd` (Stable
+Diffusion 1.5 with a LoRA trained on the training fold) in the place of `diffusion` in F1, E1 and E2.
+The same holds for E3 and the families of A1.5: `diffusion_sd` is compared with `baseline` exactly as
+the other 7 full-label conditions are, and every family keeps 8 conditions and 32 comparisons.
+`diffusion`, like every condition outside the protocol, is described in the tables and never tested.

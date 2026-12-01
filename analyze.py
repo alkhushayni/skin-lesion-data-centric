@@ -7,9 +7,11 @@ Statistics follow ANALYSIS_PLAN.md and live in stats.py: macro-F1 on pooled out-
 bootstrap clustered by lesion wherever a lesion_id exists, exact McNemar, Holm within the fixed families
 (F1 full-label, F2 label-budget, E1 external ISIC 2019, E2 external PH2), and the decision rule
 "Holm-adjusted bootstrap p < 0.05 AND |delta| above the seed-noise floor (2 x SD of the baseline over the
-3 extra training seeds in --seed-noise)", written to the column `meaningful`. Amendment 1 adds, for the
-external multi-class sets (ISIC 2019, Derm7pt): the prior-shift analysis (raw, EM-adapted and oracle
-priors) and the same analyses per site (BCN, MSK).
+3 extra training seeds in --seed-noise)", written to the column `meaningful`. Amendment 1 adds Derm7pt
+(E3), the label-budget comparisons on the external sets (EB1, EB2, EB3) and, for the external multi-class
+sets (ISIC 2019, Derm7pt): the prior-shift analysis (raw, EM-adapted and oracle priors) and the same
+analyses per site (BCN, MSK). The synthetic-image condition of the full-label families is `diffusion_sd`
+(Deviation 1 of the plan); `diffusion`, `dcgan` and `balanced_softmax` are described and never tested.
 
 Writes to <results>/analysis/: per_run_metrics.csv, summary.csv, comparisons_internal.csv,
 comparisons_external.csv, external_prior_shift.csv, external_priors.csv, seed_noise.csv, per_class_f1.csv,
@@ -28,25 +30,25 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_curve, auc as sk_auc
 
-from config import (CLASSES, MODELS, STRATEGIES, FULL_STRATEGIES, BUDGET_STRATEGIES,
-                    EXTRA_TRAIN_SEEDS)
+from config import CLASSES, MODELS, BUDGET_STRATEGIES, EXTRA_TRAIN_SEEDS
 from metrics import compute_metrics, binary_melanoma_metrics, confusion
 from models import DISPLAY_NAMES
 from runinfo import read_process_configs, config_differences, process_config_table
-from stats import (BUDGET_FAMILY, EXTERNAL_METRIC, FULL_FAMILY, PAIRED_ADJUSTMENTS, compare_external,
-                   compare_internal, decide, external_views, family_id, gaps, prior_shift_tables, scope_key,
-                   statistic, view_statistic, write_comparisons)
+from stats import (BUDGET_FAMILY, CONDITIONS, EXTERNAL_METRIC, EXTERNAL_REGIMES, FULL_CONDITIONS, FULL_FAMILY,
+                   PAIRED_ADJUSTMENTS, REFERENCES, compare_external, compare_internal, decide, external_views,
+                   family_id, gaps, prior_shift_tables, scope_key, statistic, view_statistic, write_comparisons)
 
 C = len(CLASSES)
 MEL = CLASSES.index("mel")
 MKEY = {"cnn": "CNN", "resnet50": "RES", "inceptionv3": "INC", "mobilenetv2": "MOB", "efficientnet_b0": "EFF",
         "vit_b16": "VIT", "convnext_tiny": "CNX", "dinov2_vitb14": "DIN", "panderm": "PAN"}
 SKEY = {"baseline": "BASE", "cwl": "CWL", "focal": "FOC", "oversample": "OVS", "dcgan": "DCG", "diffusion": "DIF",
-        "logit_adjusted_loss": "LAL", "ldam_drw": "LDM", "crt": "CRT", "posthoc_la": "PLA", "balanced_softmax": "BSM",
+        "diffusion_sd": "DSD", "logit_adjusted_loss": "LAL", "ldam_drw": "LDM", "crt": "CRT", "posthoc_la": "PLA", "balanced_softmax": "BSM",
         "sup50": "SUP", "selftrain": "ST", "st_cwl": "STC", "fixmatch": "FXM", "random": "RND", "al_lc": "ALC",
         "al_entropy": "ALE", "al_bald": "ALB", "al_coreset": "ALS", "al_cwl": "ALW"}
 SNAME = {"baseline": "Baseline", "cwl": "Class-weighted loss", "focal": "Focal loss", "oversample": "Oversampling",
-         "dcgan": "DCGAN augmentation", "diffusion": "Diffusion augmentation",
+         "dcgan": "DCGAN augmentation", "diffusion": "DDPM augmentation",
+         "diffusion_sd": "Stable Diffusion + LoRA augmentation",
          "logit_adjusted_loss": "Logit-adjusted loss", "ldam_drw": "LDAM-DRW", "crt": "Classifier re-training",
          "posthoc_la": "Post-hoc logit adjustment", "balanced_softmax": "Balanced softmax",
          "sup50": "Supervised (50%)",
@@ -58,6 +60,12 @@ METRICS = {"accuracy": "ACC", "balanced_accuracy": "BACC", "macro_f1": "MF1", "m
            "brier": "BRIER"}
 PCT = {"accuracy", "balanced_accuracy", "mel_sens_at_spec80", "mel_spec_at_sens90"}
 MINORITY = [c for c in CLASSES if c != "nv"]
+GENERATORS = {"dcgan": "DCGAN", "diffusion": "DDPM", "diffusion_sd": "SD + LoRA"}   # conditions with synthetic images
+# quality of the synthetic images: (key of the report, format, factor). FID, KID x 1000 and nearest-neighbour
+# SSIM for every generator; diffusion_sd also reports nearest-neighbour LPIPS and the share of generated
+# images whose nearest-neighbour SSIM is above the memorisation threshold (in %).
+QUALITY = [("fid", "{:.1f}", 1), ("kid", "{:.1f}", 1000), ("nn_ssim", "{:.3f}", 1), ("nn_lpips", "{:.3f}", 1),
+           ("frac_nn_ssim_above_threshold", "{:.1f}", 100)]
 
 
 # ------------------------------------------------------------------ loading
@@ -208,7 +216,10 @@ def main():
     df.to_csv(os.path.join(out, "per_run_metrics.csv"), index=False)
     edf.to_csv(os.path.join(out, "external_metrics.csv"), index=False)
     models = [m for m in MODELS if m in set(df.model)]
-    strategies = [s for s in STRATEGIES if s in set(df.strategy)]
+    strategies = [s for s in CONDITIONS if s in set(df.strategy)]
+    unknown = sorted(set(df.strategy) - set(CONDITIONS))
+    if unknown:
+        print(f"WARNING: conditions this analysis does not know are left out of every table: {', '.join(unknown)}")
     budget_models = [m for m in models if set(df[df.model == m].strategy) & set(BUDGET_STRATEGIES)]
     df.groupby(["model", "strategy"]).agg(["mean", "std"]).to_csv(os.path.join(out, "summary.csv"))
     V["N_FOLDS"] = str(df.fold.nunique())
@@ -318,24 +329,28 @@ def main():
         return pooled_of[(m, s)]
     cdf = decide(compare_internal(get_pooled, complete, models, budget_models, a.bootstrap), floors)
 
-    # ---------------- external families (E1 ISIC 2019, E2 PH2; Amendment 1: E3 Derm7pt, per site, EM-adapted
-    # priors): ensembles of the fold models. Only the views of the reference are kept in memory.
+    # ---------------- external families (E1 ISIC 2019, E2 PH2; Amendment 1: E3 Derm7pt, the label-budget
+    # comparisons EB1 to EB3, per site, EM-adapted priors): ensembles of the fold models. Only the views of
+    # the references are kept in memory.
     ref_views = {}
     def get_views(name, m, s):
-        if s == "baseline":
-            if (name, m) not in ref_views:
-                ref_views[(name, m)] = ensemble_views(runs, m, s, name, truths.get(name), n_folds)
-            return ref_views[(name, m)]
+        if s in REFERENCES:
+            if (name, m, s) not in ref_views:
+                ref_views[(name, m, s)] = ensemble_views(runs, m, s, name, truths.get(name), n_folds)
+            return ref_views[(name, m, s)]
         return ensemble_views(runs, m, s, name, truths.get(name), n_folds)
-    ecdf = decide(compare_external(get_views, models, a.bootstrap), floors)
+    ecdf = decide(compare_external(get_views, models, a.bootstrap, budget_models), floors)
     write_comparisons(out, cdf, ecdf)
     # what is missing is said aloud: a set that was not predicted (e.g. Derm7pt without DERM7PT_DIR), a family
     # with fewer comparisons than planned, comparisons without a seed-noise floor
-    notes = gaps(cdf, {"default": len(models), "F2": len(budget_models)}) + gaps(ecdf, {"default": len(models)})
-    for name in EXTERNAL_METRIC:
-        if ecdf.empty or not (ecdf.dataset == name).any():
-            notes.append(f"family {family_id(name)}: not run, this results folder has no complete predictions for "
-                         f"the external set '{name}'")
+    n_run = {"default": len(models), "budget": len(budget_models)}
+    notes = gaps(cdf, n_run) + gaps(ecdf, n_run)
+    for regime, ms in (("full", models), ("budget", budget_models)):
+        for name in EXTERNAL_METRIC:
+            fam = family_id(name, regime=regime)
+            if ms and (ecdf.empty or not (ecdf.family == fam).any()):
+                notes.append(f"family {fam}: not run, this results folder has no complete predictions for the "
+                             f"external set '{name}'")
     V["N_ANALYSIS_GAPS"] = str(len(notes))
     json.dump(notes, open(os.path.join(out, "analysis_gaps.json"), "w"), indent=1)
     for note in notes:
@@ -344,11 +359,14 @@ def main():
     shift.to_csv(os.path.join(out, "external_prior_shift.csv"), index=False)
     priors.to_csv(os.path.join(out, "external_priors.csv"), index=False)
 
-    cell = lambda r: r.dataset.upper() if (r.site, r.adjustment) == ("all", "raw") \
-        else f"{r.dataset}_{r.site}_{r.adjustment}".upper()
+    # keys: ECMP_<SET>[_<SITE>_<ADJ>]_<COND>_<MODEL> for the comparisons with the baseline, and
+    # ECMP_BUDGET_<SET>[_<SITE>_<ADJ>]_<COND>vs<REF>_<MODEL> for the label-budget comparisons
+    cell = lambda r: ("BUDGET_" if r.regime == "budget" else "") + (
+        r.dataset.upper() if (r.site, r.adjustment) == ("all", "raw") else f"{r.dataset}_{r.site}_{r.adjustment}".upper())
     if not ecdf.empty:
         for r in ecdf.itertuples():
-            key = f"ECMP_{cell(r)}_{SKEY[r.strategy]}_{MKEY[r.model]}"
+            cond = SKEY[r.strategy] if r.regime == "full" else f"{SKEY[r.strategy]}vs{SKEY[r.reference]}"
+            key = f"ECMP_{cell(r)}_{cond}_{MKEY[r.model]}"
             V[key] = f"{r.delta:+.3f}{'*' if r.meaningful else ''}\n[{r.lo:+.3f}, {r.hi:+.3f}]"
             V[key + "_PBS"] = f_p(r.p_boot_holm)
         for fam, sub in ecdf.groupby("family"):
@@ -372,9 +390,9 @@ def main():
             V[f"N_CMP_{key}"] = str(int((cdf.family == fam).sum()))
 
     # ---------------- ranking within regimes
-    for regime in (FULL_STRATEGIES, BUDGET_STRATEGIES):
+    for regime in (FULL_CONDITIONS, BUDGET_STRATEGIES):
         present = [s for s in regime if s in strategies]
-        ms = models if regime is FULL_STRATEGIES else budget_models
+        ms = models if regime is FULL_CONDITIONS else budget_models
         ranks = {s: [] for s in present}
         for m in ms:
             vals = {s: df[(df.model == m) & (df.strategy == s)].macro_f1.mean() for s in present}
@@ -418,8 +436,8 @@ def main():
         sel = [e["selected_iteration"] for e in st]
         V["ST_SEL_ITER_MEDIAN"], V["ST_SEL_ITER_RANGE"] = f"{np.median(sel):.0f}", f"{min(sel)}–{max(sel)}"
 
-    # ---------------- synthetic image quality
-    for gen in ("dcgan", "diffusion"):
+    # ---------------- synthetic image quality (<generator>_report_fold<k>.json, written by run_experiments.py)
+    for gen in GENERATORS:
         reps = [json.load(open(p)) for p in sorted(glob.glob(os.path.join(a.results, f"{gen}_report_fold*.json")))]
         if not reps:
             continue
@@ -428,11 +446,11 @@ def main():
             ent = [r[c] for r in reps if c in r]
             V[f"Q_{g}_{c.upper()}_NREAL"] = f"{np.mean([e['n_real'] for e in ent]):.0f}" if ent else "–"
             V[f"Q_{g}_{c.upper()}_NGEN"] = f"{np.mean([e['n_generated'] for e in ent]):.0f}" if ent else "–"
-            for q, f in (("fid", "{:.1f}"), ("kid", "{:.1f}"), ("nn_ssim", "{:.3f}")):
-                vals = [e[q] * (1000 if q == "kid" else 1) for e in ent if q in e]
+            for q, f, scale in QUALITY:
+                vals = [e[q] * scale for e in ent if q in e]
                 V[f"Q_{g}_{c.upper()}_{q.upper()}"] = f.format(np.mean(vals)) if vals else "–"
-        for q, f in (("fid", "{:.1f}"), ("kid", "{:.1f}"), ("nn_ssim", "{:.3f}")):
-            vals = [e[q] * (1000 if q == "kid" else 1) for r in reps for e in r.values() if q in e]
+        for q, f, scale in QUALITY:
+            vals = [e[q] * scale for r in reps for e in r.values() if q in e]
             V[f"Q_{g}_MEAN_{q.upper()}"] = f.format(np.mean(vals)) if vals else "–"
         V[f"Q_{g}_MINUTES"] = f"{np.mean([sum(e.get('train_seconds', 0) + e.get('sample_seconds', 0) for e in r.values()) for r in reps]) / 60:.1f}"
 
@@ -524,7 +542,8 @@ def sentences(df, edf, cdf, models, budget_models, V):
             return f"The effect of {name.lower()} depended on the architecture: significant gains for {', '.join(e['up'])} and losses for {', '.join(e['down'])} (change {rng})."
         return f"{name} did not differ significantly from {refname} for any architecture under the pre-registered decision rule (change {rng})."
     names = {"cwl": "class-weighted loss", "focal": "focal loss", "oversample": "oversampling", "dcgan": "DCGAN augmentation",
-             "diffusion": "diffusion augmentation", "logit_adjusted_loss": "logit-adjusted loss", "ldam_drw": "LDAM-DRW",
+             "diffusion": "DDPM augmentation", "diffusion_sd": "Stable Diffusion augmentation",
+             "logit_adjusted_loss": "logit-adjusted loss", "ldam_drw": "LDAM-DRW",
              "crt": "classifier re-training", "posthoc_la": "post-hoc logit adjustment",
              "selftrain": "self-training", "st_cwl": "self-training with CWL",
              "fixmatch": "FixMatch", "al_lc": "least-confidence AL", "al_entropy": "entropy AL", "al_bald": "BALD AL",
@@ -721,7 +740,7 @@ def figures(runs, df, edf, pcf, cdf, models, budget_models, strategies, out, cac
 
     # per-class F1 heat map
     if not pcf.empty:
-        tab = pcf.groupby("strategy")[CLASSES].mean().reindex([s for s in STRATEGIES if s in set(pcf.strategy)])
+        tab = pcf.groupby("strategy")[CLASSES].mean().reindex([s for s in CONDITIONS if s in set(pcf.strategy)])
         fig, ax = plt.subplots(figsize=(6.2, 0.32 * len(tab) + 1.0))
         im = ax.imshow(tab.values, cmap="viridis", vmin=0, vmax=1, aspect="auto")
         for i in range(tab.shape[0]):
@@ -736,7 +755,7 @@ def figures(runs, df, edf, pcf, cdf, models, budget_models, strategies, out, cac
     if not edf.empty and "isic2019" in set(edf.dataset):
         e = edf[edf.dataset == "isic2019"].groupby("strategy").macro_f1.mean()
         i_ = df.groupby("strategy").macro_f1.mean()
-        ss = [s for s in STRATEGIES if s in e.index and s in i_.index]
+        ss = [s for s in CONDITIONS if s in e.index and s in i_.index]
         fig, ax = plt.subplots(figsize=(6.5, 2.8))
         x = np.arange(len(ss))
         ax.bar(x - 0.2, [i_[s] for s in ss], 0.4, label="HAM10000 (internal, cross-validated)")
@@ -745,16 +764,16 @@ def figures(runs, df, edf, pcf, cdf, models, budget_models, strategies, out, cac
         ax.legend(fontsize=7)
         save(fig, out, "external")
 
-    # synthetic examples: DCGAN vs diffusion (fold 1)
+    # synthetic examples of every generator that was run (first fold)
     ex = {}
-    for gen in ("dcgan", "diffusion"):
+    for gen in GENERATORS:
         for c in MINORITY:
             p = os.path.join(cache_dir, f"{gen}_fold0", f"{c}_examples.npy")
             if os.path.exists(p):
                 ex[(gen, c)] = np.load(p)
     if ex:
-        gens = [g for g in ("dcgan", "diffusion") if any(k[0] == g for k in ex)]
-        per = 6 // len(gens)                                   # 6 columns: 3 per generator, or 6 for one generator
+        gens = [g for g in GENERATORS if any(k[0] == g for k in ex)]
+        per = 6 // len(gens)                                   # 6 columns shared by the generators: 6, 3 or 2 each
         cls = [c for c in MINORITY if any((g, c) in ex for g in gens)]
         fig, ax = plt.subplots(len(cls), 6, figsize=(6.0, 1.05 * len(cls)), squeeze=False)
         for i, c in enumerate(cls):
@@ -763,8 +782,8 @@ def figures(runs, df, edf, pcf, cdf, models, budget_models, strategies, out, cac
                 a_ = ax[i, j]; a_.axis("off")
                 if (gen, c) in ex and len(ex[(gen, c)]) > jj:
                     a_.imshow(ex[(gen, c)][jj])
-                if i == 0 and len(gens) > 1 and jj == 1:
-                    a_.set_title("DCGAN" if gen == "dcgan" else "Diffusion", fontsize=8)
+                if i == 0 and len(gens) > 1 and jj == (per - 1) // 2:
+                    a_.set_title(GENERATORS[gen], fontsize=8)
             ax[i, 0].text(-0.15, 0.5, c, transform=ax[i, 0].transAxes, ha="right", va="center", fontsize=8)
         save(fig, out, "synthetic_examples")
 

@@ -7,7 +7,9 @@
 # analyze.py with the seed-noise floor -> the files every table comes from. The baseline CNN stands in for
 # the backbones. External sets: ISIC 2019 (two sites, lesion_id for part of the images), PH2 and Derm7pt
 # (its folder is passed as DERM7PT_DIR, see external.py).
-# diffusion_sd is not in this list: it has its own, short smoke test (tests/smoke_sd.sh, tiny random pipeline).
+# The analysis tests diffusion_sd in the full-label families. diffusion_sd is not in the list of conditions run
+# here: it has its own, short smoke test (tests/smoke_sd.sh, tiny random pipeline). So before the analysis
+# tests/standin_diffusion_sd.py copies the results of `diffusion` under that name (smoke test only).
 set -e
 cd "$(dirname "$0")/.."
 PY=${PYTHON:-python}
@@ -28,6 +30,7 @@ $PY run_experiments.py $COMMON $EXT --out-dir "$D/results/main" --strategies $AL
 for s in 1 2 3; do
   $PY run_experiments.py $COMMON $EXT --out-dir "$D/results/seed_noise/seed$s" --strategies baseline --set $SET train_seed=$s
 done
+$PY tests/standin_diffusion_sd.py "$D/results/main"
 $PY analyze.py --results "$D/results/main" --cache-dir "$D/cache" --seed-noise "$D/results/seed_noise" \
     --lr-selection "$D/results/lr_selection.json" --bootstrap 200
 A="$D/results/main/analysis"

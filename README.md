@@ -6,8 +6,8 @@ statistically tested benchmark with external validation". It reproduces every nu
 This is **protocol v2**. What is run, what is compared with what, and when a difference counts was fixed in
 [ANALYSIS_PLAN.md](ANALYSIS_PLAN.md) (git tag `analysis-plan-v2`) before the code below was written. The defaults of
 `config.py` are the protocol; `kaggle_run.py` and the shell scripts pass no protocol value. Amendment 1 of the plan
-(2026-12-01, before any real experiment was run) adds Derm7pt, the prior-shift analysis and the per-site analysis of the
-external sets; it changes nothing above it.
+(2026-12-01, before any real experiment was run) adds Derm7pt, the label-budget comparisons on the external sets, the
+prior-shift analysis and the per-site analysis of the external sets; it changes nothing above it.
 
 ## 1. Setup
 
@@ -73,7 +73,7 @@ hyper-parameters); `analyze.py` reads all of them and reports any protocol setti
 | File | Content |
 |---|---|
 | `comparisons_internal.csv` | families F1 and F2: Δ macro-F1 on the pooled out-of-fold predictions, 95 % CI, bootstrap p and exact McNemar p (raw and Holm), `bootstrap_unit`, seed-noise `floor`, `meaningful` |
-| `comparisons_external.csv` | families E1 (ISIC 2019), E2 (PH2), E3 (Derm7pt) on the 5-fold-ensemble mean probabilities, and for the multi-class sets the same comparisons per site (`E1-BCN`, `E1-MSK`) and after EM prior adaptation (`-em`); same columns |
+| `comparisons_external.csv` | on the 5-fold-ensemble mean probabilities: families E1 (ISIC 2019), E2 (PH2), E3 (Derm7pt) with the 8 full-label comparisons, families EB1, EB2, EB3 with the 9 label-budget comparisons on the same sets, and for the multi-class sets the same comparisons per site (`E1-BCN`, `EB1-MSK`, ...) and after EM prior adaptation (`-em`); same columns, `regime` says full or budget |
 | `external_prior_shift.csv`, `external_priors.csv` | macro-F1 of every condition on ISIC 2019 (all, BCN, MSK) and Derm7pt with the probabilities as predicted, EM-adapted and with oracle priors; the source, estimated and true priors |
 | `external_sets.csv` | images per external set, site and class; bootstrap clusters; images with a `lesion_id` |
 | `seed_noise.csv` | the baseline statistic of each extra seed and the floor, per backbone and analysis |
@@ -106,7 +106,7 @@ fold reports "ready"), `--stage full`, `--stage budget`, `--stage seeds` (see th
 | Label budgets | 50 % of the training fold labelled (whole lesions, drawn per class) for the semi-supervised conditions; active learning from 20 % to 50 % in 5 % steps (6 rounds) |
 | Label-budget conditions (EfficientNet-B0, DINOv2 ViT-B/14, PanDerm) | `sup50` supervised 50 %; `selftrain` self-training (θ = 0.90, ≤ 5 iterations of 10 epochs); `st_cwl` self-training + CWL; `fixmatch` FixMatch (τ = 0.95, μ = 2, λ = 1, ≤ 50 epochs); `random` sampling and AL `al_lc` least confidence, `al_entropy` entropy, `al_bald` BALD (10 MC-dropout samples), `al_coreset` core-set k-centre, `al_cwl` least confidence + CWL; 10 epochs per round |
 | External tests | ISIC 2019 non-HAM images (7 HAM classes, SCC/UNK excluded); PH2 melanoma vs nevus; never used for training, selection or tuning |
-| External tests, Amendment 1 | Derm7pt (third set, E3): diagnoses mapped to a HAM class only where the mapping is not in doubt (BCC → `bcc`; the 7 nevus types → `nv`; melanoma incl. in situ → `mel`; dermatofibroma → `df`; vascular lesion → `vasc`; seborrheic keratosis → `bkl`; melanoma metastasis, lentigo, melanosis and miscellaneous dropped; no `akiec`), macro-F1 over the classes a set holds. ISIC 2019 site (BCN / MSK) from the `lesion_id` prefix, else from the image name. Prior shift for ISIC 2019 and Derm7pt: macro-F1 as predicted, after EM prior adaptation on the unlabelled external images (Saerens et al. 2002; source prior = mean out-of-fold probability of the condition) and with oracle priors; paired comparisons as predicted and EM-adapted; all of it also per site. These added families are sensitivity analyses and are not counted as further gains or losses |
+| External tests, Amendment 1 | Derm7pt (third set, E3): diagnoses mapped to a HAM class only where the mapping is not in doubt (BCC → `bcc`; the 7 nevus types → `nv`; melanoma incl. in situ → `mel`; dermatofibroma → `df`; vascular lesion → `vasc`; seborrheic keratosis → `bkl`; melanoma metastasis, lentigo, melanosis and miscellaneous dropped; no `akiec`), macro-F1 over the classes a set holds. ISIC 2019 site (BCN / MSK) from the `lesion_id` prefix, else from the image name. Prior shift for ISIC 2019 and Derm7pt: macro-F1 as predicted, after EM prior adaptation on the unlabelled external images (Saerens et al. 2002; source prior = mean out-of-fold probability of the condition) and with oracle priors; paired comparisons as predicted and EM-adapted; all of it also per site. These added families are sensitivity analyses and are not counted as further gains or losses. Label-budget comparisons on the external sets: EB1 (ISIC 2019, Δ macro-F1), EB2 (PH2, Δ melanoma AUC), EB3 (Derm7pt, Δ macro-F1), each the 9 comparisons of F2 on the 3 label-budget backbones (27), with the seed-noise floor of the set; a check of transfer of F2, with the same per-site and EM-adapted sensitivity families. In every full-label family the synthetic-image condition is `diffusion_sd` (it takes the place of `diffusion`, which is described and not tested); `stats.py` makes this replacement itself |
 | Metrics | primary: macro-F1 on pooled out-of-fold predictions; secondary: accuracy, balanced accuracy, MCC, macro AUC, per-class F1, melanoma AUC / sensitivity at 80 % specificity / specificity at 90 % sensitivity, ECE, Brier |
 | Statistics (`stats.py`) | paired bootstrap (2000 resamples, clustered by lesion wherever a `lesion_id` exists, by image otherwise; the column `bootstrap_unit` says which) for Δ macro-F1: 95 % CI and two-sided p; exact McNemar as secondary; Holm within four fixed families: F1 full-label, each of the 8 conditions vs `baseline` (4 backbones, 32 comparisons); F2 label-budget vs the equal-budget reference (`selftrain`, `st_cwl`, `fixmatch` vs `sup50`; the four AL criteria vs `random`; `al_cwl` vs `al_lc`; `st_cwl` vs `selftrain`; 3 backbones, 27); E1 ISIC 2019 (the 8 comparisons of F1, Δ macro-F1, ensemble of the 5 fold models; 32); E2 PH2 (the same, Δ melanoma AUC; 32) |
 | Seed-noise floor and decision rule | per backbone, the baseline is retrained with 3 extra training seeds on all 5 folds (same splits); floor = 2 × SD of its pooled macro-F1 (E1, E2: of the statistic on that external set). A gain (or loss) counts only if the Holm-adjusted bootstrap p < 0.05 AND \|Δ\| exceeds the floor; without the seed runs nothing counts |
@@ -182,8 +182,11 @@ stored, synthetic images enter the training set only, training continues from it
 memorisation checks find copied images; the Holm families against the text of
 ANALYSIS_PLAN.md and the pre-registered text against its tag; the clustered bootstrap (wider intervals than by image on
 clustered data); EM prior adaptation (recovers known priors); lesion_id, site and the Derm7pt mapping of `external.py`;
-Supplementary Table S6 from all process records. The smoke test ends with `tests/check_smoke_outputs.py`, which checks
-the families, sites, floors and tables of the analysis files.
+Supplementary Table S6 from all process records; the whole analysis on a small made-up results folder that holds
+`diffusion_sd` and label-budget results (`tests/test_analyze_end_to_end.py`). The smoke test ends with
+`tests/check_smoke_outputs.py`, which checks the families, sites, floors and tables of the analysis files; because
+`diffusion_sd` is not trained in this smoke test, `tests/standin_diffusion_sd.py` copies the results of `diffusion` under
+that name before the analysis.
 
 ## 5. Files
 
