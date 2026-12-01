@@ -102,6 +102,8 @@ def main():
     trains_panderm = "panderm" in proto.models and "--no-pretrained" not in opts.runner_args
     if trains_panderm and any(s in ("select", "full", "budget", "seeds") for s in a.stage):
         pipeline.resolve_panderm_ckpt(opts.panderm_ckpt, (d.results, a.work))      # stop now, not after hours
+    if any(s != "analyze" for s in a.stage) and not a.dev_models:
+        pipeline.require_gpus(N_GPUS)                       # two processes, one per T4
     if a.prev:
         restore(a.prev, a.work)
     outcomes = {}

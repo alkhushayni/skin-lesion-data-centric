@@ -848,6 +848,7 @@ def run_stage(stage, d, opts, session, proto=None, cfg=None, sizes=None, say=_pr
             done = sum(run_state(r, d, table, current) == "done" for r in runs)
             say(f"  [{time.strftime('%H:%M')}] stage {stage}: {done}/{len(runs)} runs finished", flush=True)
     purge_panderm_weights(d.results, say)
+    table, current = register_fingerprints(d.results)       # again: the code may have been edited meanwhile
     left = pending_runs(stage, proto, cfg, d, table, current)
     failed = [j for j, code in results if isinstance(code, int) and code != 0]
     if failed:
@@ -987,6 +988,20 @@ def run_stages(stages, d, opts, proto=None, cfg=None, say=_print, t0=None):
     return out
 
 
+def require_gpus(n):
+    """Stop unless this machine has n CUDA devices: without one the runner would train on the CPU, and a
+    process bound to a GPU that does not exist would do the same."""
+    try:
+        import torch
+        have = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    except ImportError:
+        have = 0
+    if have < n:
+        raise SystemExit(f"{n} GPU process(es) were asked for, but this machine has {have} CUDA device(s). "
+                         + ("On Kaggle choose the accelerator 'GPU T4 x2'." if n > 1 else
+                            "The stages need a GPU; `python pipeline.py --estimate` needs none."))
+
+
 def exit_code(outcomes):
     """0: every stage complete. 3: a stage needs another session. 1: a stage failed or refused to start."""
     if any(o in ("failed", "refused") for o in outcomes.values()):
@@ -1038,19 +1053,20 @@ def main():
     ap.add_argument("--derm7pt-dir", default="data/Derm7pt")
     ap.add_argument("--cache-dir", default="cache")
     ap.add_argument("--results", default="results")
-    ap.add_argument("--gpus", type=int, default=1, help="GPU processes that run at the same time")
+    ap.add_argument("--gpus", type=int, default=None, help="GPU processes that run at the same time (default 1)")
     ap.add_argument("--estimate", action="store_true",
                     help="no data, no GPU: print the GPU-hours per stage and the sessions (2 x T4, 11 h unless "
                          "--gpus / --hours say otherwise) and write <results>/stage_plan.json")
     a = ap.parse_args()
     t0 = time.time()
     d = Dirs(*map(os.path.abspath, (a.ham_dir, a.isic2019_dir, a.ph2_dir, a.derm7pt_dir, a.cache_dir, a.results)))
-    opts, proto = options_from(a, a.gpus, ckpt_forbidden=(os.path.join(os.path.dirname(os.path.abspath(a.results)),
+    opts, proto = options_from(a, a.gpus or 1, ckpt_forbidden=(os.path.join(os.path.dirname(os.path.abspath(a.results)),
                                                                        "results_release"),))
     if a.estimate:
         os.makedirs(d.results, exist_ok=True)
         plan = stage_plan(proto, None, _read_json(os.path.join(d.results, "fold_sizes.json")),
-                          compute.load_speeds(d.results), a.gpus if a.gpus > 1 else 2, a.hours or 11.0, opts=opts)
+                          compute.load_speeds(d.results), a.gpus or 2, a.hours or 11.0 if not a.gpus else a.hours,
+                          opts=opts)
         json.dump(plan, open(os.path.join(d.results, "stage_plan.json"), "w", encoding="utf-8"), indent=1)
         print_plan(plan)
         print(f"\nwritten: {os.path.join(d.results, 'stage_plan.json')}")
@@ -1060,6 +1076,8 @@ def main():
     if any(s != "analyze" for s in a.stage) and not a.dev_models:
         d.ham, d.isic2019 = check_dataset("ham10000", d.ham), check_dataset("isic2019", d.isic2019)
         d.ph2, d.derm7pt = check_dataset("ph2", d.ph2), check_dataset("derm7pt", d.derm7pt)
+    if any(s in RUN_STAGES for s in a.stage) and not a.dev_models:
+        require_gpus(opts.n_gpus)
     if any(s in RUN_STAGES or s == "test" for s in a.stage):
         note_startup(d, ensure_caches(d)[2])
     sys.exit(exit_code(run_stages(a.stage, d, opts, proto, t0=t0)))
